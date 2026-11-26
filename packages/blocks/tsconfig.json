@@ -1,0 +1,10 @@
+{
+  "extends": "@clothing/config/tsconfig/base.json",
+  "compilerOptions": {
+    "lib": ["dom", "ES2022"],
+    "jsx": "react-jsx",
+    "outDir": "./dist",
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

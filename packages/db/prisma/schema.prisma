@@ -1,0 +1,4272 @@
+// Prisma schema — Fashion Commerce Platform.
+// Conventions (docs/PROJECT_SPEC.md §5): tables snake_case plural; id cuid2 string;
+// created_at/updated_at on every table; soft delete (deleted_at) on catalog, CMS,
+// customers, staff; money fields are Int poisha; LocalizedText is JSONB (modeled
+// here as `Json`, shape `{ bn?: string; en?: string }` — see packages/shared/src/i18n).
+//
+// Milestone 1 scope (docs/PROJECT_SPEC.md §16 M1): system/staff, settings,
+// ui_strings, locations, media, audit. Catalog/inventory/customers/orders/CMS
+// etc. are designed together with their own milestones (M2+) rather than
+// bolted on here — see docs/DECISIONS.md "Milestone 0 scope boundary" for the
+// same reasoning applied again at M1.
+//
+// Deferred from the full §5.1 "System and staff" table list — not needed to
+// satisfy M1's acceptance criteria, added when the milestone that needs them
+// arrives (recorded in docs/DECISIONS.md): approval_requests, notifications_admin,
+// saved_views, api_keys, outbound_webhooks (+ deliveries), webhook_events,
+// courier_area_mappings.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Settings, UI strings
+// ---------------------------------------------------------------------------
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedBy String?  @map("updated_by")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("settings")
+}
+
+model UiString {
+  key       String   @id
+  bn        String
+  en        String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("ui_strings")
+}
+
+// ---------------------------------------------------------------------------
+// Staff, roles, RBAC
+// ---------------------------------------------------------------------------
+
+enum StaffUserStatus {
+  active
+  disabled
+}
+
+model StaffUser {
+  id                  String          @id @default(cuid(2))
+  name                String
+  email               String          @unique @db.Citext
+  passwordHash        String          @map("password_hash")
+  totpSecret          String?         @map("totp_secret")
+  totpEnabled         Boolean         @default(false) @map("totp_enabled")
+  // §16 M15 — the agent's own phone for click-to-call (the provider rings it first).
+  phone               String?         @map("phone")
+  locale              String          @default("bn")
+  avatarMediaId       String?         @map("avatar_media_id")
+  status              StaffUserStatus @default(active)
+  lastLoginAt         DateTime?       @map("last_login_at")
+  // Login lockout (docs/PROJECT_SPEC.md §12 "login rate limit and lockout").
+  failedLoginAttempts Int             @default(0) @map("failed_login_attempts")
+  lockedUntil         DateTime?       @map("locked_until")
+  // §16 M11 order queue — opts this staff member into auto-assignment;
+  // `lastQueueAssignedAt` drives round-robin fairness.
+  takesOrderQueue     Boolean         @default(false) @map("takes_order_queue")
+  lastQueueAssignedAt DateTime?       @map("last_queue_assigned_at")
+  createdAt           DateTime        @default(now()) @map("created_at")
+  updatedAt           DateTime        @updatedAt @map("updated_at")
+  deletedAt           DateTime?       @map("deleted_at")
+
+  avatar            Media?              @relation(fields: [avatarMediaId], references: [id], onDelete: SetNull)
+  sessions          StaffSession[]
+  roles             StaffRole[]
+  notifications     StaffNotification[]
+  pushSubscriptions PushSubscription[]
+
+  @@index([status])
+  @@index([avatarMediaId])
+  @@map("staff_users")
+}
+
+model StaffSession {
+  id          String    @id @default(cuid(2))
+  staffUserId String    @map("staff_user_id")
+  tokenHash   String    @unique @map("token_hash")
+  ip          String?
+  userAgent   String?   @map("user_agent")
+  expiresAt   DateTime  @map("expires_at")
+  // Idle timeout (§12): bumped on every authenticated request, independent
+  // of `expiresAt`'s absolute lifetime.
+  lastSeenAt  DateTime  @default(now()) @map("last_seen_at")
+  revokedAt   DateTime? @map("revoked_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@index([staffUserId])
+  @@index([expiresAt])
+  @@map("staff_sessions")
+}
+
+model Role {
+  id          String   @id @default(cuid(2))
+  name        String   @unique
+  description String?
+  isSystem    Boolean  @default(false) @map("is_system")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  permissions RolePermission[]
+  staff       StaffRole[]
+
+  @@map("roles")
+}
+
+model RolePermission {
+  id         String @id @default(cuid(2))
+  roleId     String @map("role_id")
+  permission String
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permission])
+  @@index([permission])
+  @@map("role_permissions")
+}
+
+model StaffRole {
+  id          String @id @default(cuid(2))
+  staffUserId String @map("staff_user_id")
+  roleId      String @map("role_id")
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+  role      Role      @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([staffUserId, roleId])
+  @@index([roleId])
+  @@map("staff_roles")
+}
+
+// ---------------------------------------------------------------------------
+// Audit log
+// ---------------------------------------------------------------------------
+
+enum AuditActorType {
+  staff
+  system
+  customer
+  api_key
+}
+
+model AuditLog {
+  id         String         @id @default(cuid(2))
+  actorType  AuditActorType @map("actor_type")
+  actorId    String?        @map("actor_id")
+  action     String
+  entityType String         @map("entity_type")
+  entityId   String?        @map("entity_id")
+  before     Json?
+  after      Json?
+  ip         String?
+  userAgent  String?        @map("user_agent")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  // Append-only: no updatedAt, no soft delete, no update/delete access from app code.
+
+  @@index([entityType, entityId])
+  @@index([actorType, actorId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Provider framework
+// ---------------------------------------------------------------------------
+
+enum ProviderMode {
+  sandbox
+  live
+}
+
+model ProviderInstance {
+  id         String       @id @default(cuid(2))
+  capability String
+  driver     String
+  name       String
+  enabled    Boolean      @default(false)
+  mode       ProviderMode @default(sandbox)
+  isDefault  Boolean      @default(false) @map("is_default")
+  priority   Int          @default(0)
+  // Encrypted at rest (AES-256-GCM, see packages/shared/src/crypto): the column
+  // is JSONB, but its value is always `{ iv, tag, ciphertext }` (base64), never
+  // plaintext config. See packages/shared/src/providers.
+  config     Json
+  createdAt  DateTime     @default(now()) @map("created_at")
+  updatedAt  DateTime     @updatedAt @map("updated_at")
+
+  logs  ProviderLog[]
+  media Media[]
+
+  @@index([capability])
+  @@map("provider_instances")
+}
+
+model ProviderLog {
+  id                 String   @id @default(cuid(2))
+  providerInstanceId String   @map("provider_instance_id")
+  operation          String
+  status             String
+  durationMs         Int      @map("duration_ms")
+  // Redacted by the provider wrapper before being written — never raw secrets.
+  request            Json?
+  response           Json?
+  correlationId      String?  @map("correlation_id")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  providerInstance ProviderInstance @relation(fields: [providerInstanceId], references: [id], onDelete: Cascade)
+
+  @@index([providerInstanceId])
+  @@index([createdAt])
+  @@map("provider_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Queue / scheduler (admin-visible schedules; pg-boss owns its own tables)
+// ---------------------------------------------------------------------------
+
+enum ScheduledTaskStatus {
+  pending
+  running
+  done
+  failed
+}
+
+model ScheduledTask {
+  id        String              @id @default(cuid(2))
+  type      String
+  payload   Json?
+  runAt     DateTime            @map("run_at")
+  status    ScheduledTaskStatus @default(pending)
+  lastError String?             @map("last_error")
+  createdAt DateTime            @default(now()) @map("created_at")
+  updatedAt DateTime            @updatedAt @map("updated_at")
+
+  @@index([status, runAt])
+  @@map("scheduled_tasks")
+}
+
+// ---------------------------------------------------------------------------
+// Locations (Bangladesh)
+// ---------------------------------------------------------------------------
+
+model Division {
+  id   String @id @default(cuid(2))
+  code String @unique
+  name Json
+
+  districts District[]
+
+  @@map("divisions")
+}
+
+model District {
+  id         String @id @default(cuid(2))
+  divisionId String @map("division_id")
+  code       String @unique
+  name       Json
+
+  division Division @relation(fields: [divisionId], references: [id], onDelete: Cascade)
+  areas    Area[]
+
+  @@index([divisionId])
+  @@map("districts")
+}
+
+enum AreaType {
+  upazila
+  thana
+  city_area
+}
+
+model Area {
+  id          String   @id @default(cuid(2))
+  districtId  String   @map("district_id")
+  // Stable natural key for seed idempotency and courier area-mapping tools
+  // (`<districtCode>-<slug(nameEn)>`), since `name` (LocalizedText JSONB)
+  // can't itself be a unique/upsert key in Postgres via Prisma.
+  code        String   @unique
+  name        Json
+  type        AreaType
+  isDhakaCity Boolean  @default(false) @map("is_dhaka_city")
+  postcode    String?
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  district District @relation(fields: [districtId], references: [id], onDelete: Cascade)
+
+  @@index([districtId])
+  @@index([isDhakaCity])
+  @@map("areas")
+}
+
+// ---------------------------------------------------------------------------
+// Media library
+// ---------------------------------------------------------------------------
+
+model MediaFolder {
+  id        String   @id @default(cuid(2))
+  name      String
+  parentId  String?  @map("parent_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  parent   MediaFolder?  @relation("MediaFolderParent", fields: [parentId], references: [id], onDelete: SetNull)
+  children MediaFolder[] @relation("MediaFolderParent")
+  media    Media[]
+
+  @@index([parentId])
+  @@map("media_folders")
+}
+
+enum MediaKind {
+  image
+  video
+  document
+  font
+}
+
+model Media {
+  id                 String    @id @default(cuid(2))
+  folderId           String?   @map("folder_id")
+  kind               MediaKind
+  // "local" | "s3" | "cloudinary" (packages/shared provider driver key) —
+  // which storage driver this file lives in, so it can be served/deleted/
+  // regenerated correctly even if the active driver setting changes later
+  // (docs/DECISIONS.md, Cloudinary change request 2026-10-22).
+  storageDriver      String    @map("storage_driver")
+  storageKey         String    @map("storage_key")
+  // Set only when storageDriver's config comes from `provider_instances`
+  // (e.g. cloudinary), never for the env-configured default. Deleting that
+  // instance is blocked while media rows reference it — see
+  // ProviderInstancesController.
+  providerInstanceId String?   @map("provider_instance_id")
+  // Cloudinary public_id (or any future provider's native id). Null for
+  // local/s3, which only need storageKey.
+  externalId         String?   @map("external_id")
+  // Cloudinary resource_type vocabulary (image/video/raw), populated for
+  // every asset regardless of provider so it's ready when an asset moves.
+  resourceType       String    @default("image") @map("resource_type")
+  // Cloudinary asset version, for cache-busting delivery URLs. Null otherwise.
+  version            Int?
+  originalName       String    @map("original_name")
+  mimeType           String    @map("mime_type")
+  sizeBytes          Int       @map("size_bytes")
+  width              Int?
+  height             Int?
+  blurDataUrl        String?   @map("blur_data_url")
+  focalX             Float?    @map("focal_x")
+  focalY             Float?    @map("focal_y")
+  // { thumb: { key, width, height }, md: {...}, lg: {...} } — generated
+  // sizes. Null for cloudinary-backed assets, which size on the fly
+  // (packages/shared/src/media/url.ts) instead of pre-generating.
+  variants           Json?
+  altText            Json?     @map("alt_text")
+  uploadedBy         String?   @map("uploaded_by")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  deletedAt          DateTime? @map("deleted_at")
+
+  folder           MediaFolder?           @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  providerInstance ProviderInstance?      @relation(fields: [providerInstanceId], references: [id], onDelete: SetNull)
+  usages           MediaUsage[]
+  staffAvatarOf    StaffUser[]
+  productMedia     ProductMedia[]
+  visualFeatures   ProductVisualFeature[]
+
+  @@index([folderId])
+  @@index([providerInstanceId])
+  @@index([kind])
+  @@map("media")
+}
+
+model MediaUsage {
+  id         String   @id @default(cuid(2))
+  mediaId    String   @map("media_id")
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  media Media @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@unique([mediaId, entityType, entityId])
+  @@index([entityType, entityId])
+  @@map("media_usages")
+}
+
+enum MediaMigrationJobStatus {
+  pending
+  running
+  done
+  failed
+  cancelled
+}
+
+// "Move media to provider X" (change request 2026-10-22, §7): a resumable,
+// chunked background job — apps/api's MediaMigrationService processes a
+// bounded batch per scheduler tick and advances `cursor`, so a restart
+// continues instead of starting over. Super Admin only.
+model MediaMigrationJob {
+  id             String                  @id @default(cuid(2))
+  // "env" or a provider_instances.id — same vocabulary as `media.defaultProvider`.
+  toProvider     String                  @map("to_provider")
+  dryRun         Boolean                 @default(false) @map("dry_run")
+  status         MediaMigrationJobStatus @default(pending)
+  totalCount     Int                     @default(0) @map("total_count")
+  processedCount Int                     @default(0) @map("processed_count")
+  failedCount    Int                     @default(0) @map("failed_count")
+  // Last processed Media.id (ids sort chronologically — cuid2) — the resume point.
+  cursor         String?
+  lastError      String?                 @map("last_error")
+  createdBy      String?                 @map("created_by")
+  createdAt      DateTime                @default(now()) @map("created_at")
+  updatedAt      DateTime                @updatedAt @map("updated_at")
+  finishedAt     DateTime?               @map("finished_at")
+
+  @@map("media_migration_jobs")
+}
+
+// ---------------------------------------------------------------------------
+// Catalog (Milestone 2, docs/PROJECT_SPEC.md §5.3/§16 M2)
+//
+// Slugs are a single ASCII identifier shared by both locales, not localized
+// per-locale paths — simplest option consistent with golden rule 1, and the
+// storefront routing that would need per-locale slugs doesn't exist before
+// M3/M4 anyway (docs/DECISIONS.md). `search_document` is modeled as
+// Unsupported because Postgres generated columns require IMMUTABLE
+// expressions and `to_tsvector` is STABLE — it's kept in sync by a trigger
+// instead (see migration.sql), the standard Postgres full-text pattern.
+// ---------------------------------------------------------------------------
+
+enum AttributeType {
+  select
+  multiselect
+  text
+  number
+  boolean
+  color
+}
+
+model Attribute {
+  id             String        @id @default(cuid(2))
+  code           String        @unique
+  name           Json
+  type           AttributeType
+  isFilterable   Boolean       @default(true) @map("is_filterable")
+  isVisibleOnPdp Boolean       @default(true) @map("is_visible_on_pdp")
+  sortOrder      Int           @default(0) @map("sort_order")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  values                 AttributeValue[]
+  productAttributeValues ProductAttributeValue[]
+
+  @@map("attributes")
+}
+
+model AttributeValue {
+  id           String   @id @default(cuid(2))
+  attributeId  String   @map("attribute_id")
+  value        Json
+  slug         String
+  colorHex     String?  @map("color_hex")
+  imageMediaId String?  @map("image_media_id")
+  sortOrder    Int      @default(0) @map("sort_order")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  attribute              Attribute               @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+  productAttributeValues ProductAttributeValue[]
+
+  @@unique([attributeId, slug])
+  @@map("attribute_values")
+}
+
+enum SizeSystemType {
+  letter
+  numeric
+  kids_age
+  free_size
+  custom
+}
+
+model SizeSystem {
+  id        String         @id @default(cuid(2))
+  name      Json
+  type      SizeSystemType
+  // Ordered [{ code, label: LocalizedText }] — kept as JSON since order matters
+  // and Postgres scalar arrays can't hold structured values.
+  values    Json
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  options ProductOption[]
+
+  @@map("size_systems")
+}
+
+enum LengthUnit {
+  inch
+  cm
+}
+
+model SizeChart {
+  id           String     @id @default(cuid(2))
+  name         Json
+  unitDefault  LengthUnit @default(cm) @map("unit_default")
+  // [{ key, label: LocalizedText }]
+  columns      Json
+  // [{ size, measurements: { [columnKey]: number } }]
+  rows         Json
+  howToMeasure Json?      @map("how_to_measure")
+  notes        Json?
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  categories Category[]
+  products   Product[]
+
+  @@map("size_charts")
+}
+
+model Category {
+  id             String    @id @default(cuid(2))
+  parentId       String?   @map("parent_id")
+  name           Json
+  slug           String    @unique
+  description    Json?
+  imageMediaId   String?   @map("image_media_id")
+  bannerMediaId  String?   @map("banner_media_id")
+  sortOrder      Int       @default(0) @map("sort_order")
+  isActive       Boolean   @default(true) @map("is_active")
+  seoTitle       Json?     @map("seo_title")
+  seoDescription Json?     @map("seo_description")
+  sizeChartId    String?   @map("size_chart_id")
+  // Attribute ids that apply to products in this category — drives which
+  // attribute inputs the product editor shows, not a hard constraint.
+  attributeIds   String[]  @default([]) @map("attribute_ids")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at")
+
+  parent            Category?         @relation("CategoryParent", fields: [parentId], references: [id], onDelete: SetNull)
+  children          Category[]        @relation("CategoryParent")
+  sizeChart         SizeChart?        @relation(fields: [sizeChartId], references: [id], onDelete: SetNull)
+  products          Product[]
+  productCategories ProductCategory[]
+
+  @@index([parentId])
+  @@index([sizeChartId])
+  @@map("categories")
+}
+
+enum ProductStatus {
+  draft
+  active
+  archived
+  scheduled
+}
+
+enum ProductType {
+  standard
+  bundle
+  gift_card
+  preorder
+}
+
+model Product {
+  id                  String                   @id @default(cuid(2))
+  title               Json
+  slug                String                   @unique
+  subtitle            Json?
+  description         Json?
+  shortDescription    Json?                    @map("short_description")
+  categoryId          String?                  @map("category_id")
+  brandLabel          Json?                    @map("brand_label")
+  tags                String[]                 @default([])
+  status              ProductStatus            @default(draft)
+  publishedAt         DateTime?                @map("published_at")
+  unpublishAt         DateTime?                @map("unpublish_at")
+  productType         ProductType              @default(standard) @map("product_type")
+  sizeChartId         String?                  @map("size_chart_id")
+  careInstructions    Json?                    @map("care_instructions")
+  fabric              Json?
+  modelInfo           Json?                    @map("model_info")
+  videoUrl            String?                  @map("video_url")
+  seoTitle            Json?                    @map("seo_title")
+  seoDescription      Json?                    @map("seo_description")
+  isFeatured          Boolean                  @default(false) @map("is_featured")
+  sortWeight          Int                      @default(0) @map("sort_weight")
+  requiresShipping    Boolean                  @default(true) @map("requires_shipping")
+  weightGramsDefault  Int?                     @map("weight_grams_default")
+  hsCode              String?                  @map("hs_code")
+  ratingAvg           Float                    @default(0) @map("rating_avg")
+  ratingCount         Int                      @default(0) @map("rating_count")
+  salesCount          Int                      @default(0) @map("sales_count")
+  // Milestone 10 (§16 M10, preorders) — only meaningful when `productType`
+  // is `preorder`; a `null` limit means uncapped. Bypasses the normal
+  // stock-sufficiency guard in `StockReservationService`/`CartPricingService`
+  // (see docs/DECISIONS.md) rather than requiring real on-hand stock.
+  preorderReleaseDate DateTime?                @map("preorder_release_date")
+  preorderLimit       Int?                     @map("preorder_limit")
+  // Milestone 10 (§16 M10, shop-the-look bundles) — only meaningful when
+  // `productType` is `bundle`. The bundle `Product` itself is never added
+  // to a cart; `BundleItem` rows name its real, sellable component variants,
+  // and `CartPricingService` applies this discount live whenever a cart
+  // holds the full set — see `packages/shared/src/catalog/bundle-pricing.ts`.
+  bundleDiscountType  BundleDiscountType       @default(none) @map("bundle_discount_type")
+  bundleDiscountValue Int?                     @map("bundle_discount_value")
+  // Kept in sync by a Postgres trigger (migration.sql) — see note above.
+  searchDocument      Unsupported("tsvector")? @map("search_document")
+  createdAt           DateTime                 @default(now()) @map("created_at")
+  updatedAt           DateTime                 @updatedAt @map("updated_at")
+  deletedAt           DateTime?                @map("deleted_at")
+
+  category             Category?               @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  sizeChart            SizeChart?              @relation(fields: [sizeChartId], references: [id], onDelete: SetNull)
+  additionalCategories ProductCategory[]
+  attributeValues      ProductAttributeValue[]
+  options              ProductOption[]
+  variants             ProductVariant[]
+  media                ProductMedia[]
+  relationsFrom        ProductRelation[]       @relation("ProductRelationFrom")
+  relationsTo          ProductRelation[]       @relation("ProductRelationTo")
+  versions             ProductVersion[]
+  collectionProducts   CollectionProduct[]
+  reviews              Review[]
+  questions            ProductQuestion[]
+  bundleItems          BundleItem[]            @relation("BundleItems")
+  bundledIn            BundleItem[]            @relation("BundleComponentOf")
+  // §16 M14 — computed recommendations and visual search features.
+  affinitiesFrom       ProductAffinity[]       @relation("ProductAffinityFrom")
+  affinitiesTo         ProductAffinity[]       @relation("ProductAffinityTo")
+  visualFeatures       ProductVisualFeature[]
+  // §16 M17 - bill of materials.
+  bomItems             BomItem[]
+
+  @@index([categoryId])
+  @@index([sizeChartId])
+  @@index([status])
+  @@map("products")
+}
+
+model ProductCategory {
+  id         String @id @default(cuid(2))
+  productId  String @map("product_id")
+  categoryId String @map("category_id")
+
+  product  Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, categoryId])
+  @@index([categoryId])
+  @@map("product_categories")
+}
+
+model ProductAttributeValue {
+  id               String  @id @default(cuid(2))
+  productId        String  @map("product_id")
+  attributeId      String  @map("attribute_id")
+  attributeValueId String? @map("attribute_value_id")
+  valueText        String? @map("value_text")
+  valueNumber      Float?  @map("value_number")
+
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  attribute      Attribute       @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+  attributeValue AttributeValue? @relation(fields: [attributeValueId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([attributeId])
+  @@index([attributeValueId])
+  @@map("product_attribute_values")
+}
+
+enum ProductOptionType {
+  size
+  color
+  generic
+}
+
+model ProductOption {
+  id           String            @id @default(cuid(2))
+  productId    String            @map("product_id")
+  name         Json
+  type         ProductOptionType
+  sizeSystemId String?           @map("size_system_id")
+  position     Int               @default(0)
+
+  product    Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sizeSystem SizeSystem?          @relation(fields: [sizeSystemId], references: [id], onDelete: SetNull)
+  values     ProductOptionValue[]
+
+  @@index([productId])
+  @@map("product_options")
+}
+
+model ProductOptionValue {
+  id                 String  @id @default(cuid(2))
+  productOptionId    String  @map("product_option_id")
+  value              Json
+  colorHex           String? @map("color_hex")
+  swatchImageMediaId String? @map("swatch_image_media_id")
+  position           Int     @default(0)
+
+  option       ProductOption  @relation(fields: [productOptionId], references: [id], onDelete: Cascade)
+  productMedia ProductMedia[]
+
+  @@index([productOptionId])
+  @@map("product_option_values")
+}
+
+model ProductVariant {
+  id             String   @id @default(cuid(2))
+  productId      String   @map("product_id")
+  sku            String   @unique
+  barcode        String?  @unique
+  // ProductOptionValue ids forming this combination — e.g. [sizeM, colorRed].
+  optionValueIds String[] @default([]) @map("option_value_ids")
+  // Poisha (golden rule 3).
+  price          Int
+  compareAtPrice Int?     @map("compare_at_price")
+  // Permission-protected (catalog.cost.read) — filtered out of API responses
+  // for staff without that permission, see ProductsController.
+  costPrice      Int?     @map("cost_price")
+  weightGrams    Int?     @map("weight_grams")
+  isActive       Boolean  @default(true) @map("is_active")
+  position       Int      @default(0)
+  imageIds       String[] @default([]) @map("image_ids")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  product            Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
+  inventoryLevels    InventoryLevel[]
+  stockMovements     StockMovement[]
+  notifyMeRequests   NotifyMeRequest[]
+  cartItems          CartItem[]
+  orderItems         OrderItem[]
+  flashSaleItems     FlashSaleItem[]
+  reviews            Review[]
+  bundleItems        BundleItem[]
+  // Milestone 12 (§16 M12).
+  purchaseOrderItems PurchaseOrderItem[]
+  bomItems           BomItem[]
+  stockTransferItems StockTransferItem[]
+  stockTakeLines     StockTakeLine[]
+
+  @@index([productId])
+  @@map("product_variants")
+}
+
+model ProductMedia {
+  id            String  @id @default(cuid(2))
+  productId     String  @map("product_id")
+  mediaId       String  @map("media_id")
+  optionValueId String? @map("option_value_id")
+  position      Int     @default(0)
+  alt           Json?
+
+  product     Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
+  media       Media               @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+  optionValue ProductOptionValue? @relation(fields: [optionValueId], references: [id], onDelete: SetNull)
+
+  @@index([productId])
+  @@index([mediaId])
+  @@index([optionValueId])
+  @@map("product_media")
+}
+
+enum ProductRelationType {
+  similar
+  complete_the_look
+  upsell
+  cross_sell
+}
+
+model ProductRelation {
+  id               String              @id @default(cuid(2))
+  productId        String              @map("product_id")
+  relatedProductId String              @map("related_product_id")
+  type             ProductRelationType
+  position         Int                 @default(0)
+
+  product        Product @relation("ProductRelationFrom", fields: [productId], references: [id], onDelete: Cascade)
+  relatedProduct Product @relation("ProductRelationTo", fields: [relatedProductId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, relatedProductId, type])
+  @@map("product_relations")
+}
+
+model ProductVersion {
+  id        String   @id @default(cuid(2))
+  productId String   @map("product_id")
+  snapshot  Json
+  createdBy String?  @map("created_by")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@map("product_versions")
+}
+
+enum CollectionType {
+  manual
+  automatic
+}
+
+model Collection {
+  id             String         @id @default(cuid(2))
+  name           Json
+  slug           String         @unique
+  description    Json?
+  imageMediaId   String?        @map("image_media_id")
+  bannerMediaId  String?        @map("banner_media_id")
+  type           CollectionType @default(manual)
+  // Automatic-type condition tree ({ all/any: [{ field, op, value }] }).
+  rules          Json?
+  sortMode       String         @default("manual") @map("sort_mode")
+  isActive       Boolean        @default(true) @map("is_active")
+  startsAt       DateTime?      @map("starts_at")
+  endsAt         DateTime?      @map("ends_at")
+  seoTitle       Json?          @map("seo_title")
+  seoDescription Json?          @map("seo_description")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+  deletedAt      DateTime?      @map("deleted_at")
+
+  collectionProducts CollectionProduct[]
+
+  @@map("collections")
+}
+
+model CollectionProduct {
+  id           String   @id @default(cuid(2))
+  collectionId String   @map("collection_id")
+  productId    String   @map("product_id")
+  position     Int      @default(0)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  collection Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  product    Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([collectionId, productId])
+  @@index([productId])
+  @@map("collection_products")
+}
+
+enum PriceScheduleTargetType {
+  variant
+  product
+  collection
+  category
+  tag
+}
+
+enum PriceScheduleStatus {
+  scheduled
+  active
+  ended
+  cancelled
+}
+
+model PriceSchedule {
+  id              String                  @id @default(cuid(2))
+  targetType      PriceScheduleTargetType @map("target_type")
+  // Entity id for variant/product/collection/category targets, the literal
+  // tag string for the "tag" target.
+  targetId        String                  @map("target_id")
+  newPrice        Int?                    @map("new_price")
+  percentChange   Float?                  @map("percent_change")
+  startsAt        DateTime                @map("starts_at")
+  endsAt          DateTime?               @map("ends_at")
+  revertOnEnd     Boolean                 @default(true) @map("revert_on_end")
+  status          PriceScheduleStatus     @default(scheduled)
+  // { [variantId]: previousPriceInPoisha } — captured when the schedule is
+  // applied, so it can be reverted exactly even if other schedules also
+  // touched the same variant in between.
+  appliedSnapshot Json?                   @map("applied_snapshot")
+  createdBy       String?                 @map("created_by")
+  createdAt       DateTime                @default(now()) @map("created_at")
+  updatedAt       DateTime                @updatedAt @map("updated_at")
+
+  @@index([status, startsAt])
+  @@index([status, endsAt])
+  @@map("price_schedules")
+}
+
+// ---------------------------------------------------------------------------
+// Inventory (Milestone 2, docs/PROJECT_SPEC.md §5.4) — stock_locations,
+// inventory_levels, stock_movements, low-stock thresholds only. Reservations,
+// transfers, stock takes, suppliers and purchase orders are M5/M12.
+// ---------------------------------------------------------------------------
+
+model StockLocation {
+  id             String   @id @default(cuid(2))
+  name           String
+  address        Json?
+  isDefault      Boolean  @default(false) @map("is_default")
+  isActive       Boolean  @default(true) @map("is_active")
+  fulfillsOnline Boolean  @default(true) @map("fulfills_online")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  inventoryLevels InventoryLevel[]
+  stockMovements  StockMovement[]
+  orderItems      OrderItem[]
+  shipments       Shipment[]
+  // Milestone 12 (§16 M12) — procurement and stock operations.
+  purchaseOrders  PurchaseOrder[]
+  transfersOut    StockTransfer[]  @relation("StockTransferFrom")
+  transfersIn     StockTransfer[]  @relation("StockTransferTo")
+  stockTakes      StockTake[]
+
+  @@map("stock_locations")
+}
+
+model InventoryLevel {
+  id                String   @id @default(cuid(2))
+  variantId         String   @map("variant_id")
+  locationId        String   @map("location_id")
+  onHand            Int      @default(0) @map("on_hand")
+  reserved          Int      @default(0) @map("reserved")
+  // Generated column (`on_hand - reserved`, see migration.sql) — never
+  // written from application code, Prisma just reads it back.
+  available         Int      @default(dbgenerated())
+  lowStockThreshold Int?     @map("low_stock_threshold")
+  binLocation       String?  @map("bin_location")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  variant  ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  location StockLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@unique([variantId, locationId])
+  @@index([locationId])
+  @@map("inventory_levels")
+}
+
+enum StockMovementReason {
+  sale
+  cancel
+  return_restock
+  damage
+  adjustment
+  transfer_in
+  transfer_out
+  purchase_receive
+  stock_take
+}
+
+model StockMovement {
+  id            String              @id @default(cuid(2))
+  variantId     String              @map("variant_id")
+  locationId    String              @map("location_id")
+  quantity      Int
+  reason        StockMovementReason
+  referenceType String?             @map("reference_type")
+  referenceId   String?             @map("reference_id")
+  note          String?
+  actor         String?
+  createdAt     DateTime            @default(now()) @map("created_at")
+
+  variant  ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  location StockLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  // Append-only (audit-log convention) — no updatedAt.
+
+  @@index([variantId, locationId])
+  @@index([createdAt])
+  @@map("stock_movements")
+}
+
+// ---------------------------------------------------------------------------
+// Search (Milestone 2) — Postgres FTS + trigram, editable Banglish synonyms.
+// ---------------------------------------------------------------------------
+
+model SearchSynonym {
+  id        String   @id @default(cuid(2))
+  // Canonical term, e.g. "panjabi".
+  term      String   @unique
+  // Equivalent spellings/scripts that should also match it, e.g.
+  // ["punjabi", "পাঞ্জাবি"] — editable in admin (docs/PROJECT_SPEC.md §16 M2).
+  synonyms  String[] @default([])
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("search_synonyms")
+}
+
+// ---------------------------------------------------------------------------
+// Catalog import/export (Milestone 2) — resumable like MediaMigrationJob.
+// The uploaded file and the generated error report are scratch data for the
+// job's lifetime, not catalog content, so they're kept as a column here
+// rather than going through the media library/provider framework.
+// ---------------------------------------------------------------------------
+
+enum CatalogImportJobStatus {
+  pending
+  running
+  done
+  failed
+  cancelled
+}
+
+model CatalogImportJob {
+  id            String                 @id @default(cuid(2))
+  fileName      String                 @map("file_name")
+  // Cleared (set null) once processing finishes — kept only long enough to
+  // process in chunks across scheduler ticks.
+  fileBytes     Bytes?                 @map("file_bytes")
+  dryRun        Boolean                @default(false) @map("dry_run")
+  status        CatalogImportJobStatus @default(pending)
+  totalRows     Int                    @default(0) @map("total_rows")
+  processedRows Int                    @default(0) @map("processed_rows")
+  createdRows   Int                    @default(0) @map("created_rows")
+  updatedRows   Int                    @default(0) @map("updated_rows")
+  errorRows     Int                    @default(0) @map("error_rows")
+  // Resume cursor — row index into the parsed sheet, 0-based.
+  cursor        Int                    @default(0)
+  // CSV text: "row,sku,message" — downloadable from the admin UI.
+  errorReport   String?                @map("error_report")
+  createdBy     String?                @map("created_by")
+  createdAt     DateTime               @default(now()) @map("created_at")
+  updatedAt     DateTime               @updatedAt @map("updated_at")
+  finishedAt    DateTime?              @map("finished_at")
+  /// §8.2 column mapping: `{ [sourceHeader]: importField | null }`. Null = auto-detected at parse time (fixed-template uploads).
+  mapping       Json?
+  /// Import options, e.g. `{ priceUnit: "bdt" | "poisha" }`.
+  options       Json?
+  warningRows   Int                    @default(0) @map("warning_rows")
+
+  files CatalogImportFile[]
+
+  @@map("catalog_import_jobs")
+}
+
+/// Images extracted from an import's ZIP upload (§8.2 "bulk upload zip"), held only until the job finishes.
+model CatalogImportFile {
+  id        String   @id @default(cuid(2))
+  jobId     String   @map("job_id")
+  /// Lower-cased file name without directories — what the `images` column / SKU match is compared against.
+  name      String
+  bytes     Bytes
+  sizeBytes Int      @map("size_bytes")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  job CatalogImportJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, name])
+  @@map("catalog_import_files")
+}
+
+/// Saved column mappings for repeat imports from the same spreadsheet template (§8.2).
+model CatalogImportPreset {
+  id        String   @id @default(cuid(2))
+  name      String   @unique
+  mapping   Json
+  options   Json?
+  createdBy String?  @map("created_by")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("catalog_import_presets")
+}
+
+// ---------------------------------------------------------------------------
+// CMS (Milestone 3, docs/PROJECT_SPEC.md §9/§16 M3)
+//
+// Block instances are kept as an ordered JSON array on the page itself
+// (`{ id, type, props, visibility?, schedule? }[]`), not normalized into
+// their own table — nothing ever queries "all pages using block type X" at
+// this milestone's scale, and the alternative (a polymorphic per-block-type
+// props table) buys nothing here. `blocksDraft`/`blocksPublished` are two
+// separate columns so "draft vs published" (§9.2) is just which column is
+// read, instead of a status flag that a half-finished edit could flip early.
+// ---------------------------------------------------------------------------
+
+enum PageStatus {
+  draft
+  scheduled
+  published
+}
+
+model Page {
+  id              String     @id @default(cuid(2))
+  slug            String     @unique
+  title           String
+  status          PageStatus @default(draft)
+  publishAt       DateTime?  @map("publish_at")
+  blocksDraft     Json       @map("blocks_draft")
+  blocksPublished Json?      @map("blocks_published")
+  seoTitle        Json?      @map("seo_title")
+  seoDescription  Json?      @map("seo_description")
+  ogImageMediaId  String?    @map("og_image_media_id")
+  noindex         Boolean    @default(false)
+  // Reserved pages (home, 404, 500, maintenance) — protected from deletion
+  // and from a slug change that would break the routes that look them up.
+  isSystem        Boolean    @default(false) @map("is_system")
+  // Policy placeholders (§9.3): seeded with needsContent=true; cleared the
+  // first time an editor publishes real content, drives the admin
+  // "content needed before launch" checklist.
+  needsContent    Boolean    @default(false) @map("needs_content")
+  lockedBy        String?    @map("locked_by")
+  lockedAt        DateTime?  @map("locked_at")
+  createdAt       DateTime   @default(now()) @map("created_at")
+  updatedAt       DateTime   @updatedAt @map("updated_at")
+  deletedAt       DateTime?  @map("deleted_at")
+
+  versions PageVersion[]
+
+  @@index([status])
+  @@map("pages")
+}
+
+model PageVersion {
+  id             String   @id @default(cuid(2))
+  pageId         String   @map("page_id")
+  blocks         Json
+  seoTitle       Json?    @map("seo_title")
+  seoDescription Json?    @map("seo_description")
+  note           String?
+  createdBy      String?  @map("created_by")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  page Page @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@index([pageId])
+  @@map("page_versions")
+}
+
+model Menu {
+  id        String   @id @default(cuid(2))
+  // Stable key a layout slot looks up by, e.g. "header", "footer", "mobile".
+  key       String   @unique
+  name      String
+  // Tree, depth <= 3 (§9.3): [{ id, label: LocalizedText, type: "category"
+  // | "collection" | "product" | "page" | "url", targetId?, url?, children? }].
+  items     Json
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("menus")
+}
+
+model AnnouncementBar {
+  id        String    @id @default(cuid(2))
+  message   Json
+  linkUrl   String?   @map("link_url")
+  linkText  Json?     @map("link_text")
+  startsAt  DateTime? @map("starts_at")
+  endsAt    DateTime? @map("ends_at")
+  isActive  Boolean   @default(true) @map("is_active")
+  position  Int       @default(0)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  @@map("announcement_bars")
+}
+
+enum PopupTrigger {
+  immediate
+  delay
+  exit_intent
+}
+
+model Popup {
+  id           String       @id @default(cuid(2))
+  name         String
+  title        Json
+  body         Json
+  imageMediaId String?      @map("image_media_id")
+  ctaText      Json?        @map("cta_text")
+  ctaUrl       String?      @map("cta_url")
+  trigger      PopupTrigger @default(delay)
+  delaySeconds Int?         @map("delay_seconds")
+  startsAt     DateTime?    @map("starts_at")
+  endsAt       DateTime?    @map("ends_at")
+  isActive     Boolean      @default(true) @map("is_active")
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+
+  @@map("popups")
+}
+
+model Redirect {
+  id         String   @id @default(cuid(2))
+  fromPath   String   @unique @map("from_path")
+  toPath     String   @map("to_path")
+  statusCode Int      @default(301) @map("status_code")
+  isActive   Boolean  @default(true) @map("is_active")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("redirects")
+}
+
+/**
+ * `newsletter_signup` block (docs/PROJECT_SPEC.md §9.1) — minimal capture; broadcast/segmentation is a marketing feature for a later milestone.
+ */
+model NewsletterSubscriber {
+  id        String   @id @default(cuid(2))
+  email     String   @unique
+  locale    String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("newsletter_subscribers")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4 (docs/PROJECT_SPEC.md §16 M4) — storefront catalog experience.
+// No `customers`/`addresses` tables yet (that's M5's customer auth) — both
+// models below are deliberately customer-less: notify-me only ever needs a
+// phone/email to message, and analytics events are anonymous-id scoped.
+// Wishlist and "recently viewed" are guest-only, client-side (localStorage)
+// for the same reason — see docs/DECISIONS.md.
+// ---------------------------------------------------------------------------
+
+enum NotifyMeChannel {
+  sms
+  email
+}
+
+enum NotifyMeStatus {
+  pending
+  notified
+  cancelled
+}
+
+model NotifyMeRequest {
+  id           String          @id @default(cuid(2))
+  variantId    String          @map("variant_id")
+  contactPhone String?         @map("contact_phone")
+  contactEmail String?         @map("contact_email")
+  channel      NotifyMeChannel
+  status       NotifyMeStatus  @default(pending)
+  notifiedAt   DateTime?       @map("notified_at")
+  createdAt    DateTime        @default(now()) @map("created_at")
+
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([variantId, status])
+  @@map("notify_me_requests")
+}
+
+/**
+ * First-party analytics (§13.3) — append-only, like `audit_logs`. Deliberately
+ * minimal: a funnel/live-dashboard reader and the Meta/GA4/TikTok server-side
+ * relays are Phase 2 (M8) consumers of this same table, not built yet.
+ */
+model AnalyticsEvent {
+  id          String   @id @default(cuid(2))
+  type        String
+  payload     Json?
+  anonymousId String?  @map("anonymous_id")
+  path        String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([type, createdAt])
+  @@map("analytics_events")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 5 (docs/PROJECT_SPEC.md §5.5-§5.7, §6.3-§6.13, §16 M5): customers
+// and auth, cart, shipping, payment rules, discounts/flash sales (basic),
+// orders and payments. Division/district/area ids on Address/Cart/Order are
+// soft references (plain String, validated in the service layer against
+// `divisions`/`districts`/`areas`), matching the existing convention for
+// cross-entity ids elsewhere in this schema (`Category.attributeIds`,
+// `PriceSchedule.targetId`) rather than a Prisma relation on every consumer —
+// see docs/DECISIONS.md. Loyalty/returns/gift-cards/affiliates/reviews and
+// full admin order management are later milestones (M6, M8, M12, M13, M16).
+// ---------------------------------------------------------------------------
+
+enum CustomerStatus {
+  active
+  blocked
+}
+
+model Customer {
+  id                       String         @id @default(cuid(2))
+  phone                    String?        @unique
+  name                     String?
+  email                    String?
+  googleId                 String?        @unique @map("google_id")
+  gender                   String?
+  birthday                 DateTime?
+  locale                   String         @default("bn")
+  pointsBalance            Int            @default(0) @map("points_balance")
+  storeCreditBalance       Int            @default(0) @map("store_credit_balance")
+  totalSpent               Int            @default(0) @map("total_spent")
+  ordersCount              Int            @default(0) @map("orders_count")
+  deliveredCount           Int            @default(0) @map("delivered_count")
+  returnedCount            Int            @default(0) @map("returned_count")
+  rejectedAtDoorCount      Int            @default(0) @map("rejected_at_door_count")
+  riskScore                Int            @default(0) @map("risk_score")
+  tags                     String[]       @default([])
+  notes                    String?
+  marketingConsentSms      Boolean        @default(false) @map("marketing_consent_sms")
+  marketingConsentEmail    Boolean        @default(false) @map("marketing_consent_email")
+  marketingConsentWhatsapp Boolean        @default(false) @map("marketing_consent_whatsapp")
+  status                   CustomerStatus @default(active)
+  referralCode             String?        @unique @map("referral_code")
+  referredBy               String?        @map("referred_by")
+  firstUtm                 Json?          @map("first_utm")
+  lastSeenAt               DateTime?      @map("last_seen_at")
+  // §16 M13 — loyalty tier (recomputed from lifetime spend) and nightly RFM
+  // scores (1–5 each, quintiles within the store; null = no order in window).
+  tierId                   String?        @map("tier_id")
+  rfmRecency               Int?           @map("rfm_recency")
+  rfmFrequency             Int?           @map("rfm_frequency")
+  rfmMonetary              Int?           @map("rfm_monetary")
+  rfmSegment               String?        @map("rfm_segment")
+  rfmScoredAt              DateTime?      @map("rfm_scored_at")
+  lastOrderAt              DateTime?      @map("last_order_at")
+  createdAt                DateTime       @default(now()) @map("created_at")
+  updatedAt                DateTime       @updatedAt @map("updated_at")
+  deletedAt                DateTime?      @map("deleted_at")
+
+  tier                    LoyaltyTier?             @relation(fields: [tierId], references: [id], onDelete: SetNull)
+  loyaltyTransactions     LoyaltyTransaction[]
+  journeyEnrollments      JourneyEnrollment[]
+  // §16 M16 — store credit ledger, gift cards bought, referrals made/received.
+  storeCreditTransactions StoreCreditTransaction[]
+  giftCardsPurchased      GiftCard[]               @relation("GiftCardPurchaser")
+  referralsMade           Referral[]               @relation("Referrer")
+  referralsReceived       Referral[]               @relation("Referee")
+
+  sessions          CustomerSession[]
+  addresses         Address[]
+  carts             Cart[]
+  orders            Order[]
+  returns           Return[]
+  reviews           Review[]
+  questions         ProductQuestion[]
+  measurement       CustomerMeasurement?
+  pushSubscriptions PushSubscription[]
+
+  @@map("customers")
+}
+
+// Milestone 8 (docs/PROJECT_SPEC.md §5.5, §16 M8): customer segments. Rules
+// are a small typed condition tree evaluated into a Prisma `where` clause at
+// read time (`apps/api/src/customers/segment-rules.ts`, the same pattern
+// `collections/collection-rules.ts` already uses for automatic collections)
+// — no materialized membership join table, so there is nothing to keep in
+// sync when a customer's stats change. `memberCountCache` is a
+// last-computed convenience for the list screen, refreshed whenever the
+// segment is viewed or edited; it is never the source of truth.
+model Segment {
+  id               String   @id @default(cuid(2))
+  name             Json
+  rules            Json
+  isDynamic        Boolean  @default(true) @map("is_dynamic")
+  memberCountCache Int      @default(0) @map("member_count_cache")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  @@map("segments")
+}
+
+model CustomerSession {
+  id               String    @id @default(cuid(2))
+  customerId       String    @map("customer_id")
+  refreshTokenHash String    @map("refresh_token_hash")
+  device           String?
+  ip               String?
+  expiresAt        DateTime  @map("expires_at")
+  revokedAt        DateTime? @map("revoked_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("customer_sessions")
+}
+
+enum OtpPurpose {
+  login
+  checkout
+  change_phone
+}
+
+model OtpCode {
+  id         String     @id @default(cuid(2))
+  phone      String
+  purpose    OtpPurpose
+  codeHash   String     @map("code_hash")
+  attempts   Int        @default(0)
+  consumedAt DateTime?  @map("consumed_at")
+  expiresAt  DateTime   @map("expires_at")
+  ip         String?
+  createdAt  DateTime   @default(now()) @map("created_at")
+
+  @@index([phone, purpose, createdAt])
+  @@index([ip, createdAt])
+  @@map("otp_codes")
+}
+
+model Address {
+  id            String   @id @default(cuid(2))
+  customerId    String   @map("customer_id")
+  label         String?
+  recipientName String   @map("recipient_name")
+  phone         String
+  altPhone      String?  @map("alt_phone")
+  divisionId    String   @map("division_id")
+  districtId    String   @map("district_id")
+  areaId        String   @map("area_id")
+  addressLine   String   @map("address_line")
+  landmark      String?
+  isDefault     Boolean  @default(false) @map("is_default")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("addresses")
+}
+
+enum CartStatus {
+  active
+  converted
+  abandoned
+}
+
+model Cart {
+  id                     String     @id @default(cuid(2))
+  customerId             String?    @map("customer_id")
+  anonymousId            String?    @map("anonymous_id")
+  locale                 String     @default("bn")
+  utm                    Json?
+  status                 CartStatus @default(active)
+  contactName            String?    @map("contact_name")
+  contactPhone           String?    @map("contact_phone")
+  contactEmail           String?    @map("contact_email")
+  divisionId             String?    @map("division_id")
+  districtId             String?    @map("district_id")
+  areaId                 String?    @map("area_id")
+  addressLine            String?    @map("address_line")
+  landmark               String?
+  selectedShippingRateId String?    @map("selected_shipping_rate_id")
+  couponCodes            String[]   @default([]) @map("coupon_codes")
+  giftWrap               Boolean    @default(false) @map("gift_wrap")
+  customerNote           String?    @map("customer_note")
+  lastActivityAt         DateTime   @default(now()) @map("last_activity_at")
+  // Milestone 10 (§16 M10, abandoned-cart recovery) — `AbandonedCartService`'s
+  // sweep flips `status` to `abandoned` + sets `abandonedAt` once a cart with
+  // contact info goes idle long enough; `recoverySequenceStep` tracks how far
+  // through the SMS/WhatsApp/email sequence it's gone, and `recoveredAt` is
+  // set (status untouched) the moment it actually converts to an order.
+  abandonedAt            DateTime?  @map("abandoned_at")
+  recoveredAt            DateTime?  @map("recovered_at")
+  recoverySequenceStep   Int        @default(0) @map("recovery_sequence_step")
+  // §16 M13 — loyalty points the (logged-in) customer asked to use; the
+  // pricing pipeline decides how many actually apply (§6.3 step 9).
+  redeemPoints           Int        @default(0) @map("redeem_points")
+  // §16 M16 — tenders and attribution chosen before placement. The gift card
+  // is stored by id (validated when applied), never as its plaintext code.
+  giftCardId             String?    @map("gift_card_id")
+  useStoreCredit         Boolean    @default(false) @map("use_store_credit")
+  referralCode           String?    @map("referral_code")
+  affiliateCode          String?    @map("affiliate_code")
+  affiliateClickedAt     DateTime?  @map("affiliate_clicked_at")
+  createdAt              DateTime   @default(now()) @map("created_at")
+  updatedAt              DateTime   @updatedAt @map("updated_at")
+
+  customer Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  items    CartItem[]
+
+  @@index([customerId])
+  @@index([anonymousId])
+  @@index([status, lastActivityAt])
+  @@map("carts")
+}
+
+model CartItem {
+  id         String   @id @default(cuid(2))
+  cartId     String   @map("cart_id")
+  variantId  String   @map("variant_id")
+  quantity   Int
+  addedPrice Int      @map("added_price")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  cart    Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, variantId])
+  @@index([variantId])
+  @@map("cart_items")
+}
+
+model ShippingZone {
+  id               String   @id @default(cuid(2))
+  name             String
+  priority         Int      @default(0)
+  matchDivisionIds String[] @default([]) @map("match_division_ids")
+  matchDistrictIds String[] @default([]) @map("match_district_ids")
+  matchAreaIds     String[] @default([]) @map("match_area_ids")
+  matchDhakaCity   Boolean  @default(false) @map("match_dhaka_city")
+  isCatchAll       Boolean  @default(false) @map("is_catch_all")
+  isActive         Boolean  @default(true) @map("is_active")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  rates ShippingRate[]
+
+  @@index([isActive, priority])
+  @@map("shipping_zones")
+}
+
+model ShippingRate {
+  id                  String   @id @default(cuid(2))
+  zoneId              String   @map("zone_id")
+  name                Json
+  baseFee             Int      @map("base_fee")
+  includedWeightGrams Int      @default(1000) @map("included_weight_grams")
+  extraFeePerStep     Int      @default(0) @map("extra_fee_per_step")
+  weightStepGrams     Int      @default(1000) @map("weight_step_grams")
+  freeOverAmount      Int?     @map("free_over_amount")
+  minOrder            Int?     @map("min_order")
+  maxOrder            Int?     @map("max_order")
+  conditions          Json?
+  estimatedDaysMin    Int      @default(1) @map("estimated_days_min")
+  estimatedDaysMax    Int      @default(3) @map("estimated_days_max")
+  isActive            Boolean  @default(true) @map("is_active")
+  position            Int      @default(0)
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  zone ShippingZone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@index([zoneId, isActive, position])
+  @@map("shipping_rates")
+}
+
+model PaymentRule {
+  id             String   @id @default(cuid(2))
+  name           String
+  priority       Int      @default(0)
+  isActive       Boolean  @default(true) @map("is_active")
+  conditions     Json
+  actions        Json
+  stopProcessing Boolean  @default(false) @map("stop_processing")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([isActive, priority])
+  @@map("payment_rules")
+}
+
+enum DiscountType {
+  code
+  automatic
+}
+
+enum DiscountValueType {
+  percent
+  fixed
+  free_shipping
+}
+
+enum DiscountStatus {
+  draft
+  active
+  scheduled
+  expired
+  disabled
+}
+
+model Discount {
+  id                  String            @id @default(cuid(2))
+  name                String
+  type                DiscountType
+  code                String?           @unique
+  valueType           DiscountValueType @map("value_type")
+  // Percent (0-100) or fixed poisha, per valueType; unused for free_shipping.
+  value               Int               @default(0)
+  conditions          Json?
+  limits              Json?
+  combinableWith      Json?             @map("combinable_with")
+  priority            Int               @default(0)
+  marginGuardOverride Boolean           @default(false) @map("margin_guard_override")
+  startsAt            DateTime?         @map("starts_at")
+  endsAt              DateTime?         @map("ends_at")
+  status              DiscountStatus    @default(draft)
+  usedCount           Int               @default(0) @map("used_count")
+  createdAt           DateTime          @default(now()) @map("created_at")
+  updatedAt           DateTime          @updatedAt @map("updated_at")
+
+  usages         DiscountUsage[]
+  orderDiscounts OrderDiscount[]
+  bulkCodes      DiscountCode[]
+
+  @@index([type, status])
+  @@map("discounts")
+}
+
+model DiscountUsage {
+  id         String   @id @default(cuid(2))
+  discountId String   @map("discount_id")
+  code       String?
+  orderId    String   @map("order_id")
+  customerId String?  @map("customer_id")
+  phone      String?
+  amount     Int
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([discountId])
+  @@index([orderId])
+  @@map("discount_usages")
+}
+
+enum FlashSaleStatus {
+  scheduled
+  active
+  ended
+  disabled
+}
+
+model FlashSale {
+  id         String          @id @default(cuid(2))
+  name       Json
+  startsAt   DateTime        @map("starts_at")
+  endsAt     DateTime        @map("ends_at")
+  status     FlashSaleStatus @default(scheduled)
+  bannerText Json?           @map("banner_text")
+  createdAt  DateTime        @default(now()) @map("created_at")
+  updatedAt  DateTime        @updatedAt @map("updated_at")
+
+  items FlashSaleItem[]
+
+  @@index([status, startsAt, endsAt])
+  @@map("flash_sales")
+}
+
+model FlashSaleItem {
+  id          String @id @default(cuid(2))
+  flashSaleId String @map("flash_sale_id")
+  variantId   String @map("variant_id")
+  salePrice   Int    @map("sale_price")
+  stockCap    Int?   @map("stock_cap")
+  soldCount   Int    @default(0) @map("sold_count")
+
+  flashSale FlashSale      @relation(fields: [flashSaleId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([flashSaleId, variantId])
+  @@index([variantId])
+  @@map("flash_sale_items")
+}
+
+// Milestone 8 (docs/PROJECT_SPEC.md §5.8, §16 M8): bulk unique codes for a
+// single `code`-type `Discount` (e.g. one "VIP10" discount issuing 500
+// distinct single-use codes) — distinct from `Discount.code` itself, which
+// is the one shared code a `code`-type discount normally uses.
+model DiscountCode {
+  id         String   @id @default(cuid(2))
+  discountId String   @map("discount_id")
+  code       String   @unique
+  usedCount  Int      @default(0) @map("used_count")
+  assignedTo String?  @map("assigned_to")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
+
+  @@index([discountId])
+  @@map("discount_codes")
+}
+
+enum OrderChannel {
+  web
+  admin
+  phone
+  messenger
+  whatsapp
+}
+
+enum OrderStatus {
+  pending_payment
+  pending
+  confirmed
+  processing
+  packed
+  shipped
+  out_for_delivery
+  delivered
+  partially_delivered
+  rejected_at_door
+  returned_to_sender
+  returned_to_warehouse
+  completed
+  on_hold
+  cancelled
+  expired
+}
+
+enum OrderPaymentStatus {
+  unpaid
+  partially_paid
+  paid
+  partially_refunded
+  refunded
+}
+
+enum FulfillmentStatus {
+  unfulfilled
+  partially_fulfilled
+  fulfilled
+  returned
+}
+
+enum RiskLevel {
+  low
+  medium
+  high
+}
+
+model Order {
+  id                        String             @id @default(cuid(2))
+  orderNumber               String             @unique @map("order_number")
+  customerId                String?            @map("customer_id")
+  channel                   OrderChannel       @default(web)
+  status                    OrderStatus        @default(pending_payment)
+  paymentStatus             OrderPaymentStatus @default(unpaid) @map("payment_status")
+  fulfillmentStatus         FulfillmentStatus  @default(unfulfilled) @map("fulfillment_status")
+  currency                  String             @default("BDT")
+  subtotal                  Int
+  discountTotal             Int                @default(0) @map("discount_total")
+  shippingFee               Int                @default(0) @map("shipping_fee")
+  shippingDiscount          Int                @default(0) @map("shipping_discount")
+  advanceRequired           Int                @default(0) @map("advance_required")
+  advancePaid               Int                @default(0) @map("advance_paid")
+  codAmount                 Int                @default(0) @map("cod_amount")
+  total                     Int
+  paidTotal                 Int                @default(0) @map("paid_total")
+  refundedTotal             Int                @default(0) @map("refunded_total")
+  shippingAddress           Json               @map("shipping_address")
+  billingContact            Json               @map("billing_contact")
+  customerNote              String?            @map("customer_note")
+  riskScore                 Int                @default(0) @map("risk_score")
+  riskReasonCodes           String[]           @default([]) @map("risk_reason_codes")
+  riskLevel                 RiskLevel          @default(low) @map("risk_level")
+  requiresReview            Boolean            @default(false) @map("requires_review")
+  assignedTo                String?            @map("assigned_to")
+  confirmedBy               String?            @map("confirmed_by")
+  confirmedAt               DateTime?          @map("confirmed_at")
+  cancelledReason           String?            @map("cancelled_reason")
+  utmSource                 String?            @map("utm_source")
+  utmMedium                 String?            @map("utm_medium")
+  utmCampaign               String?            @map("utm_campaign")
+  utmContent                String?            @map("utm_content")
+  referrer                  String?
+  landingPage               String?            @map("landing_page")
+  ip                        String?
+  userAgent                 String?            @map("user_agent")
+  deviceId                  String?            @map("device_id")
+  idempotencyKey            String?            @unique @map("idempotency_key")
+  tags                      String[]           @default([])
+  paymentTimeoutAt          DateTime?          @map("payment_timeout_at")
+  reservationReleasedAt     DateTime?          @map("reservation_released_at")
+  // §6.6 duplicate detection (RiskScoringService.findPossibleDuplicates, wired
+  // up at placement in M6) — ids of other orders that look like the same
+  // order placed twice; symmetric (each duplicate lists every other one).
+  possibleDuplicateOrderIds String[]           @default([]) @map("possible_duplicate_order_ids")
+  // Set once, the first time the order (or any of its shipments) reaches
+  // delivered/partially_delivered — drives the automatic delivered→completed
+  // sweep after `returns.windowDays` (§6.8) and the loyalty pendingDays clock
+  // (M8/M13, not wired yet).
+  deliveredAt               DateTime?          @map("delivered_at")
+  // Snapshot of `CartPricingResult.totalWeightGrams` at placement (§6.3) —
+  // shipment booking (M6) needs the order's total parcel weight and
+  // shouldn't have to re-derive it from variant/product weight fallbacks a
+  // second time.
+  totalWeightGrams          Int                @default(0) @map("total_weight_grams")
+  // §10.5/§13.3 (M8) — the client pixel's event id for this order's
+  // Purchase event, captured at placement so the server-side CAPI/MP/
+  // Events-API copy can share the same id for platform-side dedup even
+  // when `tracking.purchaseEventTiming` defers the server send until
+  // confirmation (which may happen long after the original request).
+  trackingEventId           String?            @map("tracking_event_id")
+  // §16 M11 — customer self-confirmation (SMS link / WhatsApp button).
+  // `confirmationToken` is an unguessable single-order token embedded in
+  // the link; cleared once used.
+  confirmationToken         String?            @unique @map("confirmation_token")
+  confirmationRequestedAt   DateTime?          @map("confirmation_requested_at")
+  // §16 M11 merge/split — a merged-away order points at the survivor; an
+  // order created by a split points at the order it was carved from.
+  mergedIntoOrderId         String?            @map("merged_into_order_id")
+  splitFromOrderId          String?            @map("split_from_order_id")
+  // §16 M13 — loyalty redemption at checkout (§6.3 step 9): points spent and
+  // the poisha they took off `total`. Kept apart from `discountTotal`, which
+  // stays coupons/automatic discounts only.
+  pointsRedeemed            Int                @default(0) @map("points_redeemed")
+  pointsDiscount            Int                @default(0) @map("points_discount")
+  // §16 M14 — the shopper's `anonymous_id` cookie at placement, so A/B test
+  // conversions and revenue can be attributed to the variant they saw.
+  visitorId                 String?            @map("visitor_id")
+  // §16 M16 — tenders applied at placement. Unlike points (a discount), gift
+  // cards and store credit are payments: `total` keeps the full order value,
+  // a succeeded `payments` row records each tender and `paidTotal` includes
+  // them. `referralDiscount` is the referee's first-order discount; like
+  // `pointsDiscount` it is kept apart from `discountTotal` and subtracted
+  // from `total`.
+  giftCardUsed              Int                @default(0) @map("gift_card_used")
+  giftCardId                String?            @map("gift_card_id")
+  storeCreditUsed           Int                @default(0) @map("store_credit_used")
+  referralDiscount          Int                @default(0) @map("referral_discount")
+  createdAt                 DateTime           @default(now()) @map("created_at")
+  updatedAt                 DateTime           @updatedAt @map("updated_at")
+
+  customer       Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  items          OrderItem[]
+  discounts      OrderDiscount[]
+  events         OrderEvent[]
+  payments       Payment[]
+  discountUsages DiscountUsage[]
+  shipments      Shipment[]
+  refunds        Refund[]
+  returns        Return[]
+  invoice        Invoice?
+
+  @@index([customerId])
+  @@index([status])
+  @@index([createdAt])
+  @@index([assignedTo, status])
+  @@index([visitorId])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                String  @id @default(cuid(2))
+  orderId           String  @map("order_id")
+  variantId         String  @map("variant_id")
+  locationId        String  @map("location_id")
+  title             Json
+  sku               String
+  optionsSnapshot   Json    @map("options_snapshot")
+  imageUrl          String? @map("image_url")
+  unitPrice         Int     @map("unit_price")
+  compareAtPrice    Int?    @map("compare_at_price")
+  quantity          Int
+  discountAllocated Int     @default(0) @map("discount_allocated")
+  lineTotal         Int     @map("line_total")
+  costPrice         Int?    @map("cost_price")
+  fulfilledQty      Int     @default(0) @map("fulfilled_qty")
+  returnedQty       Int     @default(0) @map("returned_qty")
+  rejectedQty       Int     @default(0) @map("rejected_qty")
+
+  order         Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  location      StockLocation  @relation(fields: [locationId], references: [id])
+  shipmentItems ShipmentItem[]
+  reviews       Review[]
+
+  @@index([orderId])
+  @@index([variantId])
+  @@map("order_items")
+}
+
+model OrderDiscount {
+  id         String            @id @default(cuid(2))
+  orderId    String            @map("order_id")
+  discountId String?           @map("discount_id")
+  code       String?
+  type       DiscountValueType
+  amount     Int
+  allocation Json?
+
+  order    Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  discount Discount? @relation(fields: [discountId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@map("order_discounts")
+}
+
+enum OrderEventType {
+  status_change
+  note
+  call_attempt
+  edit
+  payment
+  shipment
+  notification_sent
+  risk_flag
+  assigned
+  tag
+  return
+  refund
+  // Milestone 11 — merge/split and automation-rule audit trail rows.
+  merge
+  split
+  automation
+}
+
+model OrderEvent {
+  id        String         @id @default(cuid(2))
+  orderId   String         @map("order_id")
+  type      OrderEventType
+  data      Json
+  actor     Json?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_events")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 7 (docs/PROJECT_SPEC.md §6.11, §10.3, §16 M7) — message
+// templates, the per-event channel matrix with fallback order, the queued/
+// retried notification log, and staff in-app notifications.
+// ---------------------------------------------------------------------------
+
+enum NotificationChannel {
+  sms
+  email
+  whatsapp
+  // Milestone 10 (§16 M10, PWA + web push) — a 4th channel alongside the
+  // original three. Handled outside `NotificationDriversService`'s
+  // single-active-instance pattern (there's no vendor to swap — it's the
+  // W3C Web Push standard against our own VAPID identity, see
+  // `packages/shared/src/notifications/events.ts`'s doc comment and
+  // docs/DECISIONS.md) but still a real row in the channel matrix/logs.
+  push
+}
+
+// Mirrors `@clothing/shared`'s `NOTIFICATION_EVENTS` catalog keys exactly
+// (packages/shared/src/notifications/events.ts) — kept in sync by hand, the
+// same "static catalog in shared, enum in db" split every other provider
+// capability already uses (see that file's own doc comment).
+enum NotificationEvent {
+  otp_verification
+  order_placed
+  order_confirmed
+  order_shipped
+  order_out_for_delivery
+  order_delivered
+  order_partially_delivered
+  order_rejected_at_door
+  order_cancelled
+  // Milestone 10 (§16 M10) — abandoned-cart recovery sequence (3 steps) and
+  // the back-in-stock notify-me fulfillment (M4's `NotifyMeRequest`, never
+  // wired to an actual send until now).
+  abandoned_cart_1
+  abandoned_cart_2
+  abandoned_cart_3
+  back_in_stock
+  // Milestone 11 (§16 M11) — "please confirm your order" self-confirmation link.
+  order_confirmation_request
+  // Milestone 13 (§16 M13) — marketing sends with their own per-send copy
+  // (broadcast/journey bodies live on those rows, not in message_templates).
+  marketing_broadcast
+  journey_message
+  // Milestone 16 (§16 M16) — gift card delivery/receipt and referral rewards.
+  gift_card_received
+  gift_card_purchased
+  referral_reward
+}
+
+enum NotificationRecipientType {
+  customer
+  guest
+}
+
+enum NotificationLogStatus {
+  queued
+  retrying
+  sent
+  failed
+}
+
+// One row per (event, channel) — the admin-editable bn/en copy for that
+// event on that channel (§6.11). Seeded with a default for every event the
+// catalog defines; editing one never needs a code change (golden rule 1).
+model MessageTemplate {
+  id        String              @id @default(cuid(2))
+  event     NotificationEvent
+  channel   NotificationChannel
+  isActive  Boolean             @default(true) @map("is_active")
+  subjectBn String?             @map("subject_bn")
+  subjectEn String?             @map("subject_en")
+  bodyBn    String              @map("body_bn")
+  bodyEn    String              @map("body_en")
+  createdAt DateTime            @default(now()) @map("created_at")
+  updatedAt DateTime            @updatedAt @map("updated_at")
+
+  @@unique([event, channel])
+  @@map("message_templates")
+}
+
+// The channel matrix per event (§6.11: "admin chooses per event which
+// channels are active and the order of preference"). `channels` is an
+// ordered JSON array of `NotificationChannel` strings — position is the
+// fallback order, absence means disabled. No DB row for an event means "use
+// the catalog default" (same fallback-to-registry-default pattern the
+// settings registry already uses).
+model NotificationChannelRule {
+  id        String            @id @default(cuid(2))
+  event     NotificationEvent @unique
+  channels  Json
+  createdAt DateTime          @default(now()) @map("created_at")
+  updatedAt DateTime          @updatedAt @map("updated_at")
+
+  @@map("notification_channel_rules")
+}
+
+// One row per channel attempt for one notification (§6.11: "all sends are
+// queued, retried with backoff, logged in notification_logs"). A fallback to
+// the next channel in the rule's order creates a *new* row
+// (`fallbackIndex` + 1) rather than mutating this one, so the log reads as a
+// true history of every attempt across every channel tried.
+model NotificationLog {
+  id                 String                    @id @default(cuid(2))
+  event              NotificationEvent
+  channel            NotificationChannel
+  fallbackIndex      Int                       @default(0) @map("fallback_index")
+  recipientType      NotificationRecipientType @map("recipient_type")
+  recipientId        String?                   @map("recipient_id")
+  to                 String
+  // Every channel the recipient *could* be reached on at enqueue time
+  // (`{ sms?, whatsapp?, email? }`) — kept alongside `to` (the one channel
+  // actually attempted) so a fallback to the next channel in the rule's
+  // order can look up its address without re-querying the order/customer
+  // that triggered this notification.
+  contacts           Json?
+  locale             String
+  subject            String?
+  body               String
+  status             NotificationLogStatus     @default(queued)
+  attempts           Int                       @default(0)
+  maxAttempts        Int                       @default(5) @map("max_attempts")
+  nextAttemptAt      DateTime?                 @map("next_attempt_at")
+  lastError          String?                   @map("last_error")
+  providerInstanceId String?                   @map("provider_instance_id")
+  driver             String?
+  relatedEntityType  String?                   @map("related_entity_type")
+  relatedEntityId    String?                   @map("related_entity_id")
+  variables          Json?
+  createdAt          DateTime                  @default(now()) @map("created_at")
+  updatedAt          DateTime                  @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([relatedEntityType, relatedEntityId])
+  @@map("notification_logs")
+}
+
+// In-app staff bell (§16 M7 "staff notifications (in-app + email)";
+// deferred from M1's `notifications_admin` — see docs/DECISIONS.md there).
+// One row per staff recipient, not a broadcast table with a separate
+// read-receipt join — simpler, and staff notification volume is low enough
+// that per-recipient rows cost nothing worth optimizing for.
+model StaffNotification {
+  id          String    @id @default(cuid(2))
+  staffUserId String    @map("staff_user_id")
+  type        String
+  title       String
+  body        String
+  link        String?
+  readAt      DateTime? @map("read_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@index([staffUserId, readAt])
+  @@map("staff_notifications")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 8 (docs/PROJECT_SPEC.md §5.5, §10.5, §16 M8) — reviews & Q&A,
+// and the tracking-pixel server-side event delivery log.
+// ---------------------------------------------------------------------------
+
+enum ReviewFitFeedback {
+  small
+  // Spec's own wording is "small/true/large" — named `true_to_size` here
+  // rather than the reserved-sounding bare `true` for readability; the
+  // customer-facing label is still "True to size" (bn/en), set in
+  // `@clothing/shared`'s UI strings, not this enum value.
+  true_to_size
+  large
+}
+
+enum ReviewStatus {
+  pending
+  approved
+  rejected
+}
+
+model Review {
+  id           String             @id @default(cuid(2))
+  productId    String             @map("product_id")
+  variantId    String?            @map("variant_id")
+  orderItemId  String?            @map("order_item_id")
+  customerId   String?            @map("customer_id")
+  rating       Int
+  title        String?
+  body         String
+  fitFeedback  ReviewFitFeedback? @map("fit_feedback")
+  mediaUrls    String[]           @default([]) @map("media_urls")
+  status       ReviewStatus       @default(pending)
+  adminReply   String?            @map("admin_reply")
+  helpfulCount Int                @default(0) @map("helpful_count")
+  createdAt    DateTime           @default(now()) @map("created_at")
+  updatedAt    DateTime           @updatedAt @map("updated_at")
+
+  product   Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  orderItem OrderItem?      @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
+  customer  Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  helpfulVotes ReviewHelpfulVote[]
+
+  @@index([productId, status])
+  @@index([customerId])
+  @@map("reviews")
+}
+
+/// One "helpful" vote per visitor per review (customer id, or the anonymous-id cookie for guests).
+model ReviewHelpfulVote {
+  id        String   @id @default(cuid(2))
+  reviewId  String   @map("review_id")
+  voterKey  String   @map("voter_key")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  review Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, voterKey])
+  @@map("review_helpful_votes")
+}
+
+enum ProductQuestionStatus {
+  pending
+  answered
+  hidden
+}
+
+model ProductQuestion {
+  id         String                @id @default(cuid(2))
+  productId  String                @map("product_id")
+  customerId String?               @map("customer_id")
+  question   String
+  answer     String?
+  status     ProductQuestionStatus @default(pending)
+  createdAt  DateTime              @default(now()) @map("created_at")
+  updatedAt  DateTime              @updatedAt @map("updated_at")
+
+  product  Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  @@index([productId, status])
+  @@map("product_questions")
+}
+
+enum TrackingEventLogStatus {
+  queued
+  sent
+  failed
+}
+
+// Server-side pixel delivery log (§10.5: "Event delivery log in admin"). One
+// row per (event, driver) attempt — `eventId` is the same id the client
+// pixel call used for that event, so admin can confirm the acceptance
+// scenario's "client and server Purchase events share one event_id"
+// directly from this table. `driver` is a free-text driver key
+// ("meta_capi"/"ga4_mp"/"tiktok_events"/"mock"), the same "string, not an
+// enum" choice `NotificationLog.driver` already made — a tracking
+// `provider_instances` row can be any of several drivers, including more
+// than one testing the same conceptual platform, so there's no fixed small
+// enum to constrain it to.
+model TrackingEventLog {
+  id                 String                 @id @default(cuid(2))
+  eventId            String                 @map("event_id")
+  eventName          String                 @map("event_name")
+  driver             String
+  providerInstanceId String?                @map("provider_instance_id")
+  status             TrackingEventLogStatus @default(queued)
+  attempts           Int                    @default(0)
+  lastError          String?                @map("last_error")
+  payload            Json
+  relatedEntityType  String?                @map("related_entity_type")
+  relatedEntityId    String?                @map("related_entity_id")
+  createdAt          DateTime               @default(now()) @map("created_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
+
+  @@index([eventId])
+  @@index([status])
+  @@map("tracking_event_logs")
+}
+
+enum PaymentMethod {
+  cod
+  mock
+  sslcommerz
+  bkash
+  nagad
+  store_credit
+  gift_card
+}
+
+enum PaymentPurpose {
+  full
+  advance
+  balance
+}
+
+enum PaymentStatus {
+  initiated
+  pending
+  succeeded
+  failed
+  cancelled
+  expired
+}
+
+model Payment {
+  id                 String         @id @default(cuid(2))
+  orderId            String         @map("order_id")
+  providerInstanceId String?        @map("provider_instance_id")
+  method             PaymentMethod
+  purpose            PaymentPurpose
+  amount             Int
+  status             PaymentStatus  @default(initiated)
+  externalRef        String?        @map("external_ref")
+  raw                Json?
+  paidAt             DateTime?      @map("paid_at")
+  createdAt          DateTime       @default(now()) @map("created_at")
+  updatedAt          DateTime       @updatedAt @map("updated_at")
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  refunds Refund[]
+
+  @@index([orderId])
+  @@index([externalRef])
+  @@map("payments")
+}
+
+enum BlocklistEntryType {
+  phone
+  ip
+  device
+  email
+  address_keyword
+}
+
+/**
+ * §6.5 default seeded rule 1 ("active" out of the box) + §6.6 risk signal 1 — moved here from its spec table home under §5.10 since the M5 payment-rules/risk-scoring business logic needs it now, not later.
+ */
+model BlocklistEntry {
+  id        String             @id @default(cuid(2))
+  type      BlocklistEntryType
+  value     String
+  reason    String?
+  expiresAt DateTime?          @map("expires_at")
+  createdBy String?            @map("created_by")
+  createdAt DateTime           @default(now()) @map("created_at")
+
+  @@index([type, value])
+  @@map("blocklist_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 6 (docs/PROJECT_SPEC.md §5.6, §6.8-§6.10, §16 M6): fulfillment.
+// `OrderStatus` already carries the full §6.8 state machine (added ahead of
+// time in M5, see the model above) — this milestone is what actually drives
+// it: shipments/couriers, doorstep rejection & partial delivery (§6.9),
+// returns & exchanges (§6.10), refunds, invoices, and courier area mapping.
+// Labels/invoices print via the browser's own print-to-PDF, same as the
+// M2 barcode-label screen (`apps/admin/.../inventory/page.tsx`) — no new PDF
+// or barcode-image dependency, see docs/DECISIONS.md.
+// ---------------------------------------------------------------------------
+
+enum ShipmentStatus {
+  pending
+  booked
+  picked_up
+  in_transit
+  out_for_delivery
+  delivered
+  partially_delivered
+  returned_to_sender
+  rejected_at_door
+  cancelled
+  lost
+}
+
+model Shipment {
+  id                        String         @id @default(cuid(2))
+  orderId                   String         @map("order_id")
+  locationId                String         @map("location_id")
+  courierProviderInstanceId String?        @map("courier_provider_instance_id")
+  // Snapshot of which driver booked it, so the shipment stays interpretable
+  // even if the provider instance is later disabled/deleted.
+  courierDriver             String         @map("courier_driver")
+  manual                    Boolean        @default(false)
+  consignmentId             String?        @map("consignment_id")
+  trackingCode              String?        @map("tracking_code")
+  trackingUrl               String?        @map("tracking_url")
+  status                    ShipmentStatus @default(pending)
+  rawStatus                 String?        @map("raw_status")
+  codAmount                 Int            @default(0) @map("cod_amount")
+  weightGrams               Int            @map("weight_grams")
+  // §10.2 "delivery_charge_actual (courier cost)" — what the courier billed us.
+  deliveryChargeActual      Int?           @map("delivery_charge_actual")
+  // §6.9 — delivery fee the courier collected from the customer at the door
+  // on a rejection/partial delivery (distinct from deliveryChargeActual,
+  // which is what the courier charges *us*).
+  deliveryFeeCollected      Int?           @map("delivery_fee_collected")
+  bookedAt                  DateTime?      @map("booked_at")
+  deliveredAt               DateTime?      @map("delivered_at")
+  handedOverAt              DateTime?      @map("handed_over_at")
+  // Poll fallback job (§10.2: "every 2h for active shipments") — null means
+  // never polled yet.
+  lastPolledAt              DateTime?      @map("last_polled_at")
+  // §16 M12 COD reconciliation — set when a confirmed courier settlement
+  // line matched this shipment; `codSettledAmount` is what the courier
+  // actually remitted for it (may differ from `codAmount`, see the line's
+  // variance).
+  codSettledAt              DateTime?      @map("cod_settled_at")
+  codSettledAmount          Int?           @map("cod_settled_amount")
+  createdAt                 DateTime       @default(now()) @map("created_at")
+  updatedAt                 DateTime       @updatedAt @map("updated_at")
+
+  order              Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  location           StockLocation       @relation(fields: [locationId], references: [id])
+  items              ShipmentItem[]
+  events             ShipmentEvent[]
+  codSettlementLines CodSettlementLine[]
+
+  @@index([orderId])
+  @@index([status])
+  @@index([consignmentId])
+  @@index([createdAt])
+  @@map("shipments")
+}
+
+/**
+ * Which order items (and how many) travel in this parcel — almost always all of them, but kept separate from `OrderItem` so a future split-shipment doesn't need a schema change.
+ */
+model ShipmentItem {
+  id          String @id @default(cuid(2))
+  shipmentId  String @map("shipment_id")
+  orderItemId String @map("order_item_id")
+  quantity    Int
+
+  shipment  Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  @@index([shipmentId])
+  @@map("shipment_items")
+}
+
+model ShipmentEvent {
+  id         String         @id @default(cuid(2))
+  shipmentId String         @map("shipment_id")
+  status     ShipmentStatus
+  rawStatus  String?        @map("raw_status")
+  message    String?
+  occurredAt DateTime       @default(now()) @map("occurred_at")
+
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@index([shipmentId, occurredAt])
+  @@map("shipment_events")
+}
+
+enum RefundMethod {
+  original
+  bkash_manual
+  nagad_manual
+  bank
+  store_credit
+}
+
+enum RefundStatus {
+  pending
+  processing
+  completed
+  rejected
+  cancelled
+}
+
+/**
+ * Always created as `pending` for staff to action (§6.9/§10.1: "creates a refund record" / "refunds queue (pending manual refunds with trx id entry)") — nothing here auto-disburses money.
+ */
+model Refund {
+  id          String       @id @default(cuid(2))
+  orderId     String       @map("order_id")
+  paymentId   String?      @map("payment_id")
+  returnId    String?      @map("return_id")
+  amount      Int
+  method      RefundMethod
+  status      RefundStatus @default(pending)
+  reason      String?
+  approvedBy  String?      @map("approved_by")
+  externalRef String?      @map("external_ref")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  payment Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  return  Return?  @relation(fields: [returnId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([status])
+  @@map("refunds")
+}
+
+enum ReturnShippingPaidBy {
+  customer
+  brand
+}
+
+/**
+ * Admin-managed, localized reasons list (§6.10) with a per-reason default on who pays return shipping.
+ */
+model ReturnReason {
+  id            String               @id @default(cuid(2))
+  code          String               @unique
+  label         Json
+  defaultPaidBy ReturnShippingPaidBy @default(customer) @map("default_paid_by")
+  isActive      Boolean              @default(true) @map("is_active")
+  position      Int                  @default(0)
+
+  @@map("return_reasons")
+}
+
+enum ReturnType {
+  refund
+  exchange
+  store_credit
+}
+
+enum ReturnStatus {
+  requested
+  approved
+  rejected
+  pickup_scheduled
+  received
+  inspected
+  completed
+  cancelled
+}
+
+model Return {
+  id                   String                @id @default(cuid(2))
+  orderId              String                @map("order_id")
+  customerId           String?               @map("customer_id")
+  type                 ReturnType
+  status               ReturnStatus          @default(requested)
+  reasonCode           String?               @map("reason_code")
+  customerComment      String?               @map("customer_comment")
+  mediaIds             String[]              @default([]) @map("media_ids")
+  // [{ orderItemId, quantity, condition?: "pass"|"fail", restock?: boolean }]
+  // — a point-in-time snapshot of what was requested/inspected, same
+  // convention as `OrderDiscount.allocation`/`Cart` snapshots rather than a
+  // join table.
+  items                Json
+  returnShippingPaidBy ReturnShippingPaidBy? @map("return_shipping_paid_by")
+  resolution           Json?
+  exchangeOrderId      String?               @map("exchange_order_id")
+  rejectedReason       String?               @map("rejected_reason")
+  approvedBy           String?               @map("approved_by")
+  approvedAt           DateTime?             @map("approved_at")
+  receivedAt           DateTime?             @map("received_at")
+  completedAt          DateTime?             @map("completed_at")
+  createdAt            DateTime              @default(now()) @map("created_at")
+  updatedAt            DateTime              @updatedAt @map("updated_at")
+
+  order    Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  refunds  Refund[]
+
+  @@index([orderId])
+  @@index([status])
+  @@map("returns")
+}
+
+/**
+ * Just a number + timestamp (§5.6) — the PDF itself is rendered on demand by the admin app's print view (browser print-to-PDF), never stored; this only guarantees the number stays stable across re-prints.
+ */
+model Invoice {
+  id          String   @id @default(cuid(2))
+  orderId     String   @unique @map("order_id")
+  number      String   @unique
+  generatedAt DateTime @default(now()) @map("generated_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("invoices")
+}
+
+/**
+ * §10.2 "area mapping tool in admin" — maps our division/district/area to a specific courier provider instance's own location codes (Pathao city/zone/area, RedX area id, …) so booking a parcel doesn't need the staff member to remember codes.
+ */
+model CourierAreaMapping {
+  id                        String   @id @default(cuid(2))
+  courierProviderInstanceId String   @map("courier_provider_instance_id")
+  divisionId                String   @map("division_id")
+  districtId                String   @map("district_id")
+  areaId                    String?  @map("area_id")
+  courierAreaCode           String   @map("courier_area_code")
+  courierAreaName           String?  @map("courier_area_name")
+  extra                     Json?
+  createdAt                 DateTime @default(now()) @map("created_at")
+
+  @@unique([courierProviderInstanceId, divisionId, districtId, areaId])
+  @@map("courier_area_mappings")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 10 (docs/PROJECT_SPEC.md §16 M10) — conversion features. Q&A
+// (`ProductQuestion`) already shipped in M8; the self-service exchange
+// portal's guest gap and audience-targeted blocks reuse `Return`/`Segment`
+// (M6/M8) with no schema change; "lookbook" is a block type
+// (`@clothing/blocks`'s `lookbook`), not a model of its own.
+// ---------------------------------------------------------------------------
+
+/**
+ * §16 M10 "size recommender + customer measurements" — one profile per
+ * customer (not per order/session), reused across every product's
+ * recommender call. `unit` only affects how the form was filled in; values
+ * are always stored in cm/kg so `packages/shared/src/catalog/
+ * size-recommender.ts` never has to convert at read time.
+ */
+model CustomerMeasurement {
+  id           String     @id @default(cuid(2))
+  customerId   String     @unique @map("customer_id")
+  unit         LengthUnit @default(cm)
+  heightCm     Float?     @map("height_cm")
+  weightKg     Float?     @map("weight_kg")
+  chestCm      Float?     @map("chest_cm")
+  waistCm      Float?     @map("waist_cm")
+  hipCm        Float?     @map("hip_cm")
+  inseamCm     Float?     @map("inseam_cm")
+  preferredFit String     @default("regular") @map("preferred_fit")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_measurements")
+}
+
+enum BundleDiscountType {
+  none
+  percent
+  fixed_price
+}
+
+/**
+ * §16 M10 "shop-the-look bundles" — names a bundle `Product`'s (productType
+ * `bundle`) real, sellable component variants. The bundle product is never
+ * itself orderable; `componentVariant` is an exact pick (e.g. "the red,
+ * size M" top), not "any variant of this product", matching a styled photo.
+ * `CartPricingService` applies the parent's `bundleDiscountType`/`Value`
+ * live whenever a cart holds the full required set, whether added via the
+ * PDP's one-click "add the look" or line by line.
+ */
+model BundleItem {
+  id                 String @id @default(cuid(2))
+  bundleProductId    String @map("bundle_product_id")
+  componentProductId String @map("component_product_id")
+  componentVariantId String @map("component_variant_id")
+  quantity           Int    @default(1)
+  position           Int    @default(0)
+
+  bundleProduct    Product        @relation("BundleItems", fields: [bundleProductId], references: [id], onDelete: Cascade)
+  componentProduct Product        @relation("BundleComponentOf", fields: [componentProductId], references: [id], onDelete: Cascade)
+  componentVariant ProductVariant @relation(fields: [componentVariantId], references: [id], onDelete: Cascade)
+
+  @@index([bundleProductId])
+  @@index([componentVariantId])
+  @@map("bundle_items")
+}
+
+/**
+ * §16 M10 "storefront PWA + web push". Deliberately outside the generic
+ * provider-instance framework (golden rule 2 is about *swappable vendors*;
+ * Web Push is a W3C standard addressed straight at the browser's own push
+ * service via our site's VAPID keypair — there's no alternative "driver" to
+ * select, same reasoning already applied to the SSRF guard/JWT secret — see
+ * docs/DECISIONS.md). `customerId` is nullable: a guest who never logs in
+ * can still install the PWA and opt into push.
+ */
+model PushSubscription {
+  id          String    @id @default(cuid(2))
+  customerId  String?   @map("customer_id")
+  // §16 M11 admin PWA — a subscription belongs to a customer OR a staff user.
+  staffUserId String?   @map("staff_user_id")
+  endpoint    String    @unique
+  p256dh      String
+  auth        String
+  userAgent   String?   @map("user_agent")
+  locale      String    @default("bn")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  lastSentAt  DateTime? @map("last_sent_at")
+
+  customer  Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  staffUser StaffUser? @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@index([staffUserId])
+  @@map("push_subscriptions")
+}
+
+/**
+ * §16 M10 "blog/lookbook". Reuses the exact `blocksDraft`/`blocksPublished`
+ * two-column draft/publish shape `Page` established in M3 (§9.2) — a
+ * "lookbook" post is simply one built from the new `lookbook` hotspot block
+ * plus `image_text`/`product_grid`, not a separate content model.
+ */
+model BlogPost {
+  id              String     @id @default(cuid(2))
+  title           Json
+  slug            String     @unique
+  excerpt         Json?
+  coverMediaId    String?    @map("cover_media_id")
+  blocksDraft     Json       @map("blocks_draft")
+  blocksPublished Json?      @map("blocks_published")
+  tags            String[]   @default([])
+  status          PageStatus @default(draft)
+  publishedAt     DateTime?  @map("published_at")
+  seoTitle        Json?      @map("seo_title")
+  seoDescription  Json?      @map("seo_description")
+  authorStaffId   String?    @map("author_staff_id")
+  createdAt       DateTime   @default(now()) @map("created_at")
+  updatedAt       DateTime   @updatedAt @map("updated_at")
+  deletedAt       DateTime?  @map("deleted_at")
+
+  @@index([status])
+  @@map("blog_posts")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 11 (docs/PROJECT_SPEC.md §16 M11) — order operations automation.
+// ---------------------------------------------------------------------------
+
+enum AutomationRunStatus {
+  matched
+  skipped
+  failed
+}
+
+/**
+ * §5.10 `automation_rules` — trigger → conditions → actions, all editable in admin.
+ */
+model AutomationRule {
+  id             String   @id @default(cuid(2))
+  name           String
+  trigger        String
+  conditions     Json     @default("{\"match\":\"all\",\"rules\":[]}")
+  actions        Json     @default("[]")
+  stopProcessing Boolean  @default(false) @map("stop_processing")
+  priority       Int      @default(100)
+  isActive       Boolean  @default(true) @map("is_active")
+  runCount       Int      @default(0) @map("run_count")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  runs AutomationRun[]
+
+  @@index([trigger, isActive])
+  @@map("automation_rules")
+}
+
+model AutomationRun {
+  id        String              @id @default(cuid(2))
+  ruleId    String              @map("rule_id")
+  trigger   String
+  entityId  String?             @map("entity_id")
+  payload   Json
+  status    AutomationRunStatus
+  result    Json?
+  error     String?
+  createdAt DateTime            @default(now()) @map("created_at")
+
+  rule AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([ruleId, createdAt])
+  @@index([entityId])
+  @@map("automation_runs")
+}
+
+/**
+ * §16 M11 "auto courier assignment rules" — first matching active rule (by priority) picks the courier provider instance for a booking.
+ */
+model CourierAssignmentRule {
+  id                        String   @id @default(cuid(2))
+  name                      String
+  priority                  Int      @default(100)
+  conditions                Json     @default("{\"match\":\"all\",\"rules\":[]}")
+  courierProviderInstanceId String   @map("courier_provider_instance_id")
+  isActive                  Boolean  @default(true) @map("is_active")
+  createdAt                 DateTime @default(now()) @map("created_at")
+  updatedAt                 DateTime @updatedAt @map("updated_at")
+
+  @@index([isActive, priority])
+  @@map("courier_assignment_rules")
+}
+
+enum ApprovalStatus {
+  pending
+  approved
+  rejected
+  failed
+}
+
+/**
+ * §5.10 `approval_requests` — a gated action is stored here instead of executing; an approver with `approvals.decide` replays it.
+ */
+model ApprovalRequest {
+  id           String         @id @default(cuid(2))
+  type         String
+  entityType   String         @map("entity_type")
+  entityId     String         @map("entity_id")
+  summary      String
+  payload      Json
+  requestedBy  String         @map("requested_by")
+  status       ApprovalStatus @default(pending)
+  decidedBy    String?        @map("decided_by")
+  decidedAt    DateTime?      @map("decided_at")
+  decisionNote String?        @map("decision_note")
+  error        String?
+  createdAt    DateTime       @default(now()) @map("created_at")
+
+  @@index([status, createdAt])
+  @@index([entityType, entityId])
+  @@map("approval_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 12 (docs/PROJECT_SPEC.md §16 M12) — procurement, stock
+// operations, finance reconciliation, scheduled reports, anomaly alerts and
+// custom dashboards. Money is poisha throughout (golden rule 3).
+// ---------------------------------------------------------------------------
+
+/**
+ * §5.4 `suppliers` — fabric mills, garment factories, wholesalers.
+ */
+model Supplier {
+  id           String   @id @default(cuid(2))
+  name         String
+  contactName  String?  @map("contact_name")
+  phone        String?
+  email        String?
+  address      String?
+  notes        String?
+  isActive     Boolean  @default(true) @map("is_active")
+  // §16 M17 - typical days from ordering to receiving; null = use `procurement.leadTimeDays`.
+  leadTimeDays Int?     @map("lead_time_days")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  purchaseOrders PurchaseOrder[]
+  materials      Material[]
+  expenses       Expense[]
+
+  @@map("suppliers")
+}
+
+enum PurchaseOrderType {
+  purchase
+  production
+}
+
+enum PurchaseOrderStatus {
+  draft
+  sent
+  partially_received
+  received
+  cancelled
+}
+
+/**
+ * §5.4 `purchase_orders` — a purchase from a supplier or a production run at a factory; receiving adds stock at `locationId`.
+ */
+model PurchaseOrder {
+  id          String              @id @default(cuid(2))
+  number      String              @unique
+  supplierId  String              @map("supplier_id")
+  type        PurchaseOrderType   @default(purchase)
+  status      PurchaseOrderStatus @default(draft)
+  // Where received goods are stocked.
+  locationId  String              @map("location_id")
+  expectedAt  DateTime?           @map("expected_at")
+  notes       String?
+  // Sum of qtyOrdered x unitCost, recomputed server-side on every item change.
+  totalCost   Int                 @default(0) @map("total_cost")
+  createdBy   String?             @map("created_by")
+  sentAt      DateTime?           @map("sent_at")
+  receivedAt  DateTime?           @map("received_at")
+  cancelledAt DateTime?           @map("cancelled_at")
+  createdAt   DateTime            @default(now()) @map("created_at")
+  updatedAt   DateTime            @updatedAt @map("updated_at")
+
+  supplier Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  location StockLocation       @relation(fields: [locationId], references: [id])
+  items    PurchaseOrderItem[]
+
+  @@index([status])
+  @@index([supplierId])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderItem {
+  id              String @id @default(cuid(2))
+  purchaseOrderId String @map("purchase_order_id")
+  variantId       String @map("variant_id")
+  qtyOrdered      Int    @map("qty_ordered")
+  qtyReceived     Int    @default(0) @map("qty_received")
+  unitCost        Int    @map("unit_cost")
+
+  purchaseOrder PurchaseOrder  @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  @@unique([purchaseOrderId, variantId])
+  @@map("purchase_order_items")
+}
+
+enum StockTransferStatus {
+  draft
+  in_transit
+  received
+  cancelled
+}
+
+/**
+ * §5.4 `stock_transfers` — dispatch decrements the source (`transfer_out`), receipt increments the destination (`transfer_in`); stock in transit is sellable at neither location.
+ */
+model StockTransfer {
+  id             String              @id @default(cuid(2))
+  number         String              @unique
+  fromLocationId String              @map("from_location_id")
+  toLocationId   String              @map("to_location_id")
+  status         StockTransferStatus @default(draft)
+  note           String?
+  createdBy      String?             @map("created_by")
+  shippedAt      DateTime?           @map("shipped_at")
+  receivedAt     DateTime?           @map("received_at")
+  createdAt      DateTime            @default(now()) @map("created_at")
+  updatedAt      DateTime            @updatedAt @map("updated_at")
+
+  fromLocation StockLocation       @relation("StockTransferFrom", fields: [fromLocationId], references: [id])
+  toLocation   StockLocation       @relation("StockTransferTo", fields: [toLocationId], references: [id])
+  items        StockTransferItem[]
+
+  @@index([status])
+  @@map("stock_transfers")
+}
+
+model StockTransferItem {
+  id               String @id @default(cuid(2))
+  transferId       String @map("transfer_id")
+  variantId        String @map("variant_id")
+  quantity         Int
+  quantityReceived Int    @default(0) @map("quantity_received")
+
+  transfer StockTransfer  @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  variant  ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  @@unique([transferId, variantId])
+  @@map("stock_transfer_items")
+}
+
+enum StockTakeStatus {
+  counting
+  applied
+  cancelled
+}
+
+/**
+ * §5.4 `stock_takes` — `expectedQty` is the on-hand snapshot when counting started; applying adds (counted - expected) so sales made during the count are not wiped out.
+ */
+model StockTake {
+  id         String          @id @default(cuid(2))
+  number     String          @unique
+  locationId String          @map("location_id")
+  status     StockTakeStatus @default(counting)
+  note       String?
+  createdBy  String?         @map("created_by")
+  appliedBy  String?         @map("applied_by")
+  appliedAt  DateTime?       @map("applied_at")
+  createdAt  DateTime        @default(now()) @map("created_at")
+  updatedAt  DateTime        @updatedAt @map("updated_at")
+
+  location StockLocation   @relation(fields: [locationId], references: [id])
+  lines    StockTakeLine[]
+
+  @@index([status])
+  @@map("stock_takes")
+}
+
+model StockTakeLine {
+  id          String    @id @default(cuid(2))
+  stockTakeId String    @map("stock_take_id")
+  variantId   String    @map("variant_id")
+  expectedQty Int       @map("expected_qty")
+  countedQty  Int?      @map("counted_qty")
+  countedAt   DateTime? @map("counted_at")
+
+  stockTake StockTake      @relation(fields: [stockTakeId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([stockTakeId, variantId])
+  @@map("stock_take_lines")
+}
+
+enum CodSettlementStatus {
+  draft
+  confirmed
+}
+
+/**
+ * §10.6 `cod_settlements` — one courier payout (imported from the courier settlement file or fetched from its API); lines are auto-matched to shipments by consignment id.
+ */
+model CodSettlement {
+  id                        String              @id @default(cuid(2))
+  courierProviderInstanceId String?             @map("courier_provider_instance_id")
+  courierDriver             String              @map("courier_driver")
+  settlementRef             String?             @map("settlement_ref")
+  periodFrom                DateTime?           @map("period_from")
+  periodTo                  DateTime?           @map("period_to")
+  // "file" | "api" | "manual"
+  source                    String
+  fileName                  String?             @map("file_name")
+  totalCollected            Int                 @default(0) @map("total_collected")
+  totalCharges              Int                 @default(0) @map("total_charges")
+  netAmount                 Int                 @default(0) @map("net_amount")
+  // What actually landed in the bank, staff-entered on confirm.
+  receivedAmount            Int?                @map("received_amount")
+  receivedAt                DateTime?           @map("received_at")
+  status                    CodSettlementStatus @default(draft)
+  note                      String?
+  createdBy                 String?             @map("created_by")
+  confirmedBy               String?             @map("confirmed_by")
+  confirmedAt               DateTime?           @map("confirmed_at")
+  createdAt                 DateTime            @default(now()) @map("created_at")
+  updatedAt                 DateTime            @updatedAt @map("updated_at")
+
+  lines CodSettlementLine[]
+
+  @@unique([courierDriver, settlementRef])
+  @@index([status])
+  @@map("cod_settlements")
+}
+
+model CodSettlementLine {
+  id            String  @id @default(cuid(2))
+  settlementId  String  @map("settlement_id")
+  shipmentId    String? @map("shipment_id")
+  consignmentId String  @map("consignment_id")
+  collected     Int
+  charge        Int     @default(0)
+  // What we expected the courier to collect (shipment COD amount, or the
+  // door delivery fee on a rejection); null when unmatched.
+  expected      Int?
+  matched       Boolean @default(false)
+  // collected - expected (0 when unmatched).
+  variance      Int     @default(0)
+  // unmatched | variance | duplicate | already_settled | not_delivered
+  flag          String?
+  note          String?
+
+  settlement CodSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  shipment   Shipment?     @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+
+  @@index([settlementId])
+  @@index([shipmentId])
+  @@index([consignmentId])
+  @@map("cod_settlement_lines")
+}
+
+/**
+ * §10.6 `gateway_settlements` — an online payment provider payout; `expectedGross` is what our own succeeded payments for the period add up to, snapshotted when saved.
+ */
+model GatewaySettlement {
+  id                 String        @id @default(cuid(2))
+  providerInstanceId String?       @map("provider_instance_id")
+  method             PaymentMethod
+  settlementRef      String?       @map("settlement_ref")
+  periodFrom         DateTime      @map("period_from")
+  periodTo           DateTime      @map("period_to")
+  gross              Int
+  fees               Int
+  net                Int
+  expectedGross      Int           @default(0) @map("expected_gross")
+  receivedAt         DateTime?     @map("received_at")
+  note               String?
+  createdBy          String?       @map("created_by")
+  createdAt          DateTime      @default(now()) @map("created_at")
+  updatedAt          DateTime      @updatedAt @map("updated_at")
+
+  @@unique([method, settlementRef])
+  @@index([periodFrom, periodTo])
+  @@map("gateway_settlements")
+}
+
+enum ReportFrequency {
+  daily
+  weekly
+  monthly
+}
+
+/**
+ * §8.2 "Scheduled email reports (phase 2)" — a report key from the reports catalog, emailed as an HTML table on a cadence.
+ */
+model ScheduledReport {
+  id         String          @id @default(cuid(2))
+  name       String
+  reportKey  String          @map("report_key")
+  frequency  ReportFrequency
+  recipients String[]
+  locale     String          @default("bn")
+  isActive   Boolean         @default(true) @map("is_active")
+  nextRunAt  DateTime        @map("next_run_at")
+  lastSentAt DateTime?       @map("last_sent_at")
+  lastError  String?         @map("last_error")
+  createdBy  String?         @map("created_by")
+  createdAt  DateTime        @default(now()) @map("created_at")
+  updatedAt  DateTime        @updatedAt @map("updated_at")
+
+  @@index([isActive, nextRunAt])
+  @@map("scheduled_reports")
+}
+
+enum AnomalySeverity {
+  warning
+  critical
+}
+
+/**
+ * §8.2 dashboard "alerts (anomalies ...)" — one row per detected deviation; `dedupeKey` (metric + day) stops the same anomaly re-alerting on every sweep.
+ */
+model AnomalyAlert {
+  id             String          @id @default(cuid(2))
+  metric         String
+  severity       AnomalySeverity
+  observed       Float
+  expected       Float
+  message        Json
+  dedupeKey      String          @unique @map("dedupe_key")
+  acknowledgedBy String?         @map("acknowledged_by")
+  acknowledgedAt DateTime?       @map("acknowledged_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+
+  @@index([acknowledgedAt, createdAt])
+  @@map("anomaly_alerts")
+}
+
+/**
+ * §8.2 "Customizable widgets per role (phase 2)" — scope "staff" (scopeId = staff id), "role" (scopeId = role id) or "default" (scopeId = "default"); the most specific one wins.
+ */
+model DashboardLayout {
+  id        String   @id @default(cuid(2))
+  scope     String
+  scopeId   String   @map("scope_id")
+  widgets   Json
+  updatedBy String?  @map("updated_by")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([scope, scopeId])
+  @@map("dashboard_layouts")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 13 (docs/PROJECT_SPEC.md §16 M13) — CRM, marketing automation and
+// AI content.
+// ---------------------------------------------------------------------------
+
+// §5.8 `loyalty_tiers` — reached by lifetime spend; earn multiplier in percent
+// (100 = 1×) so the maths stays integer.
+model LoyaltyTier {
+  id                    String   @id @default(cuid(2))
+  name                  Json
+  minSpent              Int      @map("min_spent")
+  earnMultiplierPercent Int      @default(100) @map("earn_multiplier_percent")
+  perks                 Json?
+  color                 String?
+  position              Int      @default(0)
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  customers Customer[]
+
+  @@map("loyalty_tiers")
+}
+
+enum LoyaltyReason {
+  order_delivered
+  order_redeem
+  redeem_reversal
+  review_photo
+  birthday
+  referral
+  expire
+  adjust
+}
+
+enum LoyaltyTransactionStatus {
+  pending
+  available
+  void
+}
+
+// §5.8 `loyalty_transactions` — the ledger. `Customer.pointsBalance` is the sum
+// of available rows, kept in step inside the same transaction. Earned rows are
+// lots: `remaining` is what is left unspent, consumed soonest-expiring first by
+// redemptions and zeroed by the expiry sweep. `(reason, reference)` is unique
+// so every sweep that grants points is idempotent.
+model LoyaltyTransaction {
+  id          String                   @id @default(cuid(2))
+  customerId  String                   @map("customer_id")
+  points      Int
+  reason      LoyaltyReason
+  status      LoyaltyTransactionStatus @default(available)
+  reference   String?
+  orderId     String?                  @map("order_id")
+  remaining   Int                      @default(0)
+  availableAt DateTime?                @map("available_at")
+  expiresAt   DateTime?                @map("expires_at")
+  note        String?
+  createdBy   String?                  @map("created_by")
+  createdAt   DateTime                 @default(now()) @map("created_at")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([reason, reference])
+  @@index([customerId, createdAt])
+  @@index([status, availableAt])
+  @@index([expiresAt])
+  @@index([orderId])
+  @@map("loyalty_transactions")
+}
+
+enum JourneyType {
+  welcome
+  post_purchase
+  win_back
+  birthday
+}
+
+enum JourneyEnrollmentStatus {
+  active
+  completed
+  exited
+  failed
+}
+
+// §8.2 Marketing "Automated journeys (welcome, post-purchase review request,
+// win-back, birthday)". `steps` is an ordered JSON array of
+// `{ delayHours, channels[], bodyBn, bodyEn, subjectBn?, subjectEn?, couponDiscountId? }`;
+// `config` carries type-specific knobs (e.g. win-back inactivity days).
+model Journey {
+  id             String      @id @default(cuid(2))
+  name           String
+  type           JourneyType
+  isActive       Boolean     @default(false) @map("is_active")
+  respectConsent Boolean     @default(true) @map("respect_consent")
+  config         Json        @default("{}")
+  steps          Json        @default("[]")
+  activatedAt    DateTime?   @map("activated_at")
+  enrolledCount  Int         @default(0) @map("enrolled_count")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  enrollments JourneyEnrollment[]
+
+  @@index([type, isActive])
+  @@map("journeys")
+}
+
+// One customer pass through one journey. `contextKey` makes enrolment
+// idempotent per trigger (the order id for post-purchase, the year for
+// birthdays, the last-order date for win-back, "once" for welcome).
+model JourneyEnrollment {
+  id         String                  @id @default(cuid(2))
+  journeyId  String                  @map("journey_id")
+  customerId String                  @map("customer_id")
+  contextKey String                  @map("context_key")
+  stepIndex  Int                     @default(0) @map("step_index")
+  status     JourneyEnrollmentStatus @default(active)
+  nextRunAt  DateTime?               @map("next_run_at")
+  lastError  String?                 @map("last_error")
+  orderId    String?                 @map("order_id")
+  createdAt  DateTime                @default(now()) @map("created_at")
+  updatedAt  DateTime                @updatedAt @map("updated_at")
+
+  journey  Journey  @relation(fields: [journeyId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([journeyId, customerId, contextKey])
+  @@index([status, nextRunAt])
+  @@map("journey_enrollments")
+}
+
+enum BroadcastStatus {
+  draft
+  scheduled
+  sending
+  sent
+  cancelled
+  failed
+}
+
+// §8.2 Marketing "Campaigns: SMS/WhatsApp/email broadcasts to segments with
+// preview, test send, schedule, cost estimate, delivery report". Recipients
+// are materialized into `notification_logs` (event `marketing_broadcast`,
+// related entity `broadcast`) in id-ordered batches; `cursor` is the last
+// customer id queued so a crash resumes instead of double-sending.
+// `discountId` makes it a unique-code campaign: one single-use code per
+// recipient, assigned to them.
+model Broadcast {
+  id                String              @id @default(cuid(2))
+  name              String
+  channel           NotificationChannel
+  segmentId         String?             @map("segment_id")
+  subjectBn         String?             @map("subject_bn")
+  subjectEn         String?             @map("subject_en")
+  bodyBn            String              @map("body_bn")
+  bodyEn            String              @map("body_en")
+  discountId        String?             @map("discount_id")
+  codePrefix        String?             @map("code_prefix")
+  status            BroadcastStatus     @default(draft)
+  scheduledAt       DateTime?           @map("scheduled_at")
+  startedAt         DateTime?           @map("started_at")
+  completedAt       DateTime?           @map("completed_at")
+  recipientEstimate Int                 @default(0) @map("recipient_estimate")
+  estimatedCost     Int                 @default(0) @map("estimated_cost")
+  queuedCount       Int                 @default(0) @map("queued_count")
+  skippedCount      Int                 @default(0) @map("skipped_count")
+  cursor            String?
+  lastError         String?             @map("last_error")
+  createdBy         String?             @map("created_by")
+  createdAt         DateTime            @default(now()) @map("created_at")
+  updatedAt         DateTime            @updatedAt @map("updated_at")
+
+  @@index([status, scheduledAt])
+  @@map("broadcasts")
+}
+
+enum AudienceSyncStatus {
+  idle
+  running
+  succeeded
+  failed
+}
+
+// §8.2 Customers "audience sync to Meta/Google". One row per (segment,
+// audience provider instance); the platform audience id is remembered so
+// later syncs add to the same list.
+model AudienceSync {
+  id                 String             @id @default(cuid(2))
+  segmentId          String             @map("segment_id")
+  providerInstanceId String             @map("provider_instance_id")
+  name               String
+  externalAudienceId String?            @map("external_audience_id")
+  autoSync           Boolean            @default(false) @map("auto_sync")
+  status             AudienceSyncStatus @default(idle)
+  lastSyncedAt       DateTime?          @map("last_synced_at")
+  lastMemberCount    Int                @default(0) @map("last_member_count")
+  lastError          String?            @map("last_error")
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+
+  @@unique([segmentId, providerInstanceId])
+  @@map("audience_syncs")
+}
+
+enum AdPlatform {
+  meta
+  google
+  tiktok
+  other
+}
+
+// §5.10 `ad_spend` — CSV import first (API later). One row per day ×
+// platform × campaign; re-importing the same day overwrites it.
+model AdSpend {
+  id           String     @id @default(cuid(2))
+  date         DateTime   @db.Date
+  platform     AdPlatform
+  campaignId   String     @default("") @map("campaign_id")
+  campaignName String     @map("campaign_name")
+  spend        Int
+  impressions  Int        @default(0)
+  clicks       Int        @default(0)
+  importBatch  String?    @map("import_batch")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  @@unique([date, platform, campaignId, campaignName])
+  @@index([date])
+  @@map("ad_spend")
+}
+
+// §5.10 `ai_feature_configs` — which provider/model a feature uses, its
+// parameters, editable prompt template (versioned) and monthly budgets.
+model AiFeatureConfig {
+  id                 String   @id @default(cuid(2))
+  feature            String   @unique
+  providerInstanceId String?  @map("provider_instance_id")
+  model              String?
+  temperature        Float?
+  effort             String?
+  maxTokens          Int      @default(4000) @map("max_tokens")
+  promptTemplate     String   @map("prompt_template")
+  promptVersion      Int      @default(1) @map("prompt_version")
+  enabled            Boolean  @default(true)
+  monthlyBudgetCents Int?     @map("monthly_budget_cents")
+  monthlyTokenBudget Int?     @map("monthly_token_budget")
+  alertedMonth       String?  @map("alerted_month")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  versions AiPromptVersion[]
+
+  @@map("ai_feature_configs")
+}
+
+model AiPromptVersion {
+  id              String   @id @default(cuid(2))
+  featureConfigId String   @map("feature_config_id")
+  version         Int
+  template        String
+  createdBy       String?  @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  featureConfig AiFeatureConfig @relation(fields: [featureConfigId], references: [id], onDelete: Cascade)
+
+  @@unique([featureConfigId, version])
+  @@map("ai_prompt_versions")
+}
+
+// §5.10 `ai_usage_logs`. Cost is an estimate in micro-USD (1 USD =
+// 1,000,000) from the instance per-million-token prices.
+model AiUsageLog {
+  id                 String   @id @default(cuid(2))
+  feature            String
+  providerInstanceId String?  @map("provider_instance_id")
+  driver             String
+  model              String
+  inputTokens        Int      @default(0) @map("input_tokens")
+  outputTokens       Int      @default(0) @map("output_tokens")
+  estCostMicroUsd    Int      @default(0) @map("est_cost_micro_usd")
+  latencyMs          Int      @default(0) @map("latency_ms")
+  status             String
+  error              String?
+  actorId            String?  @map("actor_id")
+  entityType         String?  @map("entity_type")
+  entityId           String?  @map("entity_id")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  @@index([feature, createdAt])
+  @@index([createdAt])
+  @@map("ai_usage_logs")
+}
+
+enum AiDraftStatus {
+  pending
+  applied
+  discarded
+}
+
+// §10.4 "All AI output that changes content is saved as a draft for human
+// review, never auto-published." Staff may edit `output` before applying.
+model AiDraft {
+  id         String        @id @default(cuid(2))
+  feature    String
+  entityType String        @map("entity_type")
+  entityId   String        @map("entity_id")
+  input      Json?
+  output     Json
+  status     AiDraftStatus @default(pending)
+  usageLogId String?       @map("usage_log_id")
+  createdBy  String?       @map("created_by")
+  reviewedBy String?       @map("reviewed_by")
+  reviewedAt DateTime?     @map("reviewed_at")
+  createdAt  DateTime      @default(now()) @map("created_at")
+  updatedAt  DateTime      @updatedAt @map("updated_at")
+
+  @@index([entityType, entityId, status])
+  @@map("ai_drafts")
+}
+
+enum LinkScanStatus {
+  running
+  completed
+  failed
+}
+
+// §16 M13 "broken link checker" — one scan over CMS pages, blog posts, menus,
+// announcement bars, popups, product/category descriptions and redirects.
+model LinkScan {
+  id           String         @id @default(cuid(2))
+  status       LinkScanStatus @default(running)
+  linksChecked Int            @default(0) @map("links_checked")
+  brokenCount  Int            @default(0) @map("broken_count")
+  error        String?
+  createdBy    String?        @map("created_by")
+  startedAt    DateTime       @default(now()) @map("started_at")
+  finishedAt   DateTime?      @map("finished_at")
+
+  results LinkScanResult[]
+
+  @@map("link_scans")
+}
+
+model LinkScanResult {
+  id          String @id @default(cuid(2))
+  scanId      String @map("scan_id")
+  sourceType  String @map("source_type")
+  sourceId    String @map("source_id")
+  sourceLabel String @map("source_label")
+  url         String
+  kind        String
+  reason      String
+  httpStatus  Int?   @map("http_status")
+
+  scan LinkScan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+
+  @@index([scanId])
+  @@map("link_scan_results")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 14 (§16 M14) — personalization and experimentation
+// ---------------------------------------------------------------------------
+
+enum ProductAffinityKind {
+  bought_together
+  viewed_together
+}
+
+/// Item-to-item recommendations computed nightly from orders and browsing
+/// (cosine of co-occurrence). Replaced wholesale per kind on each run.
+model ProductAffinity {
+  id               String              @id @default(cuid(2))
+  productId        String              @map("product_id")
+  relatedProductId String              @map("related_product_id")
+  kind             ProductAffinityKind
+  score            Float
+  support          Int
+  computedAt       DateTime            @default(now()) @map("computed_at")
+
+  product        Product @relation("ProductAffinityFrom", fields: [productId], references: [id], onDelete: Cascade)
+  relatedProduct Product @relation("ProductAffinityTo", fields: [relatedProductId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, kind, relatedProductId])
+  @@index([relatedProductId])
+  @@index([kind, computedAt])
+  @@map("product_affinities")
+}
+
+/// Visual search index: a local pixel feature vector per product image plus
+/// optional AI vision tags (§16 M14).
+model ProductVisualFeature {
+  id         String    @id @default(cuid(2))
+  productId  String    @map("product_id")
+  mediaId    String    @map("media_id")
+  version    Int
+  vector     Float[]
+  aiTags     Json?     @map("ai_tags")
+  aiTaggedAt DateTime? @map("ai_tagged_at")
+  error      String?
+  computedAt DateTime  @default(now()) @map("computed_at")
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  media   Media   @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, mediaId])
+  @@index([mediaId])
+  @@map("product_visual_features")
+}
+
+enum ExperimentKind {
+  block
+  announcement
+  offer
+}
+
+enum ExperimentStatus {
+  draft
+  running
+  paused
+  completed
+}
+
+enum ExperimentGoal {
+  purchase
+  add_to_cart
+  click
+}
+
+/// A/B test (§9.1 block `variants`, §16 M14). `variants` is
+/// `ExperimentVariant[]` (first = control); `target` is kind-specific
+/// (`{pageId, blockId}` / `{announcementId}` / null for offers).
+model Experiment {
+  id             String           @id @default(cuid(2))
+  name           String
+  hypothesis     String?
+  kind           ExperimentKind
+  status         ExperimentStatus @default(draft)
+  goal           ExperimentGoal   @default(purchase)
+  trafficPercent Int              @default(100) @map("traffic_percent")
+  variants       Json
+  target         Json?
+  startedAt      DateTime?        @map("started_at")
+  endedAt        DateTime?        @map("ended_at")
+  winnerKey      String?          @map("winner_key")
+  createdBy      String?          @map("created_by")
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  exposures   ExperimentExposure[]
+  conversions ExperimentConversion[]
+
+  @@index([status, kind])
+  @@map("experiments")
+}
+
+/// First time a visitor actually saw an experiment (one row per visitor).
+model ExperimentExposure {
+  id           String   @id @default(cuid(2))
+  experimentId String   @map("experiment_id")
+  visitorId    String   @map("visitor_id")
+  variantKey   String   @map("variant_key")
+  firstSeenAt  DateTime @default(now()) @map("first_seen_at")
+
+  experiment Experiment @relation(fields: [experimentId], references: [id], onDelete: Cascade)
+
+  @@unique([experimentId, visitorId])
+  @@index([experimentId, variantKey])
+  @@index([visitorId])
+  @@map("experiment_exposures")
+}
+
+/// A goal reached after exposure. `reference` is the order id for purchases
+/// (so revenue sums every order) and "" otherwise (one row per visitor).
+model ExperimentConversion {
+  id           String         @id @default(cuid(2))
+  experimentId String         @map("experiment_id")
+  visitorId    String         @map("visitor_id")
+  variantKey   String         @map("variant_key")
+  goal         ExperimentGoal
+  reference    String         @default("")
+  value        Int            @default(0)
+  createdAt    DateTime       @default(now()) @map("created_at")
+
+  experiment Experiment @relation(fields: [experimentId], references: [id], onDelete: Cascade)
+
+  @@unique([experimentId, visitorId, goal, reference])
+  @@index([experimentId, variantKey, goal])
+  @@map("experiment_conversions")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 15 (§16 M15) — support
+// ---------------------------------------------------------------------------
+
+enum ConversationChannel {
+  live_chat
+  whatsapp
+  messenger
+  instagram
+}
+
+enum ConversationStatus {
+  open
+  waiting_agent
+  pending
+  resolved
+}
+
+enum MessageDirection {
+  inbound
+  outbound
+  internal
+}
+
+enum MessageAuthorType {
+  customer
+  staff
+  bot
+  system
+}
+
+enum MessageDeliveryStatus {
+  received
+  queued
+  sent
+  delivered
+  read
+  failed
+}
+
+/// One thread with one customer on one channel (§5.10 `conversations`).
+/// `contactId` is the channel's id for the customer: WhatsApp number,
+/// Messenger PSID, Instagram-scoped id, or the visitor's anonymous_id.
+model Conversation {
+  id                 String              @id @default(cuid(2))
+  channel            ConversationChannel
+  providerInstanceId String?             @map("provider_instance_id")
+  contactId          String              @map("contact_id")
+  contactName        String?             @map("contact_name")
+  contactPhone       String?             @map("contact_phone")
+  customerId         String?             @map("customer_id")
+  status             ConversationStatus  @default(open)
+  assignedTo         String?             @map("assigned_to")
+  /// The AI assistant answers while true; a staff reply or a handoff turns it off.
+  botActive          Boolean             @default(false) @map("bot_active")
+  handoffReason      String?             @map("handoff_reason")
+  /// Set when an inbound message is waiting for the assistant (crash recovery for the inline reply).
+  botPendingSince    DateTime?           @map("bot_pending_since")
+  lastMessageAt      DateTime            @default(now()) @map("last_message_at")
+  lastInboundAt      DateTime?           @map("last_inbound_at")
+  lastMessagePreview String?             @map("last_message_preview")
+  unreadCount        Int                 @default(0) @map("unread_count")
+  orderIds           String[]            @default([]) @map("order_ids")
+  tags               String[]            @default([])
+  createdAt          DateTime            @default(now()) @map("created_at")
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+
+  messages ConversationMessage[]
+  tickets  Ticket[]
+
+  @@unique([channel, contactId])
+  @@index([status, lastMessageAt])
+  @@index([assignedTo])
+  @@index([customerId])
+  @@index([botPendingSince])
+  @@map("conversations")
+}
+
+model ConversationMessage {
+  id             String                @id @default(cuid(2))
+  conversationId String                @map("conversation_id")
+  direction      MessageDirection
+  authorType     MessageAuthorType     @map("author_type")
+  staffId        String?               @map("staff_id")
+  body           String
+  attachments    Json?
+  /// Provider message id — deduplicates webhook retries and matches delivery statuses.
+  externalId     String?               @map("external_id")
+  deliveryStatus MessageDeliveryStatus @default(received) @map("delivery_status")
+  error          String?
+  /// Assistant tool calls behind a bot reply (for staff review).
+  toolTrace      Json?                 @map("tool_trace")
+  createdAt      DateTime              @default(now()) @map("created_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, externalId])
+  @@index([conversationId, createdAt])
+  @@index([externalId])
+  @@map("conversation_messages")
+}
+
+enum TicketType {
+  general
+  order_issue
+  delivery
+  return_exchange
+  payment
+  product
+  complaint
+}
+
+enum TicketPriority {
+  low
+  normal
+  high
+  urgent
+}
+
+enum TicketStatus {
+  open
+  pending
+  resolved
+  closed
+}
+
+/// §5.10 `tickets` with first-response and resolution SLA deadlines.
+model Ticket {
+  id                      String         @id @default(cuid(2))
+  number                  String         @unique
+  subject                 String
+  type                    TicketType     @default(general)
+  priority                TicketPriority @default(normal)
+  status                  TicketStatus   @default(open)
+  customerId              String?        @map("customer_id")
+  orderId                 String?        @map("order_id")
+  conversationId          String?        @map("conversation_id")
+  contactName             String?        @map("contact_name")
+  contactPhone            String?        @map("contact_phone")
+  assignedTo              String?        @map("assigned_to")
+  firstResponseDueAt      DateTime       @map("first_response_due_at")
+  firstResponseAt         DateTime?      @map("first_response_at")
+  resolutionDueAt         DateTime       @map("resolution_due_at")
+  resolvedAt              DateTime?      @map("resolved_at")
+  firstResponseBreachedAt DateTime?      @map("first_response_breached_at")
+  resolutionBreachedAt    DateTime?      @map("resolution_breached_at")
+  createdBy               String?        @map("created_by")
+  createdAt               DateTime       @default(now()) @map("created_at")
+  updatedAt               DateTime       @updatedAt @map("updated_at")
+
+  conversation Conversation?   @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  messages     TicketMessage[]
+
+  @@index([status, resolutionDueAt])
+  @@index([assignedTo, status])
+  @@index([customerId])
+  @@index([orderId])
+  @@map("tickets")
+}
+
+model TicketMessage {
+  id         String            @id @default(cuid(2))
+  ticketId   String            @map("ticket_id")
+  authorType MessageAuthorType @map("author_type")
+  staffId    String?           @map("staff_id")
+  body       String
+  /// Internal notes are never shown to the customer.
+  internal   Boolean           @default(false)
+  createdAt  DateTime          @default(now()) @map("created_at")
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_messages")
+}
+
+model CannedReply {
+  id         String   @id @default(cuid(2))
+  title      String
+  /// Typed after "/" in the composer.
+  shortcut   String   @unique
+  body       Json
+  category   String?
+  usageCount Int      @default(0) @map("usage_count")
+  createdBy  String?  @map("created_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("canned_replies")
+}
+
+enum CallStatus {
+  initiated
+  ringing
+  answered
+  completed
+  no_answer
+  busy
+  failed
+}
+
+model CallLog {
+  id                 String     @id @default(cuid(2))
+  providerInstanceId String?    @map("provider_instance_id")
+  driver             String
+  staffId            String?    @map("staff_id")
+  customerId         String?    @map("customer_id")
+  orderId            String?    @map("order_id")
+  conversationId     String?    @map("conversation_id")
+  phone              String
+  status             CallStatus @default(initiated)
+  externalId         String?    @map("external_id")
+  durationSeconds    Int?       @map("duration_seconds")
+  recordingUrl       String?    @map("recording_url")
+  error              String?
+  startedAt          DateTime   @default(now()) @map("started_at")
+  endedAt            DateTime?  @map("ended_at")
+
+  @@index([staffId, startedAt])
+  @@index([orderId])
+  @@index([externalId])
+  @@map("call_logs")
+}
+
+enum WebhookEventStatus {
+  received
+  processed
+  failed
+  rejected
+}
+
+/// Raw inbound provider webhooks (§4.3 rule 5) — kept for debugging and retried when processing failed.
+model WebhookEvent {
+  id                 String             @id @default(cuid(2))
+  capability         String
+  driver             String
+  providerInstanceId String?            @map("provider_instance_id")
+  payload            Json
+  status             WebhookEventStatus @default(received)
+  attempts           Int                @default(0)
+  error              String?
+  receivedAt         DateTime           @default(now()) @map("received_at")
+  processedAt        DateTime?          @map("processed_at")
+
+  @@index([status, receivedAt])
+  @@map("webhook_events")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 16 (docs/PROJECT_SPEC.md §5.8, §6.12, §16 M16) — loyalty
+// extensions: store credit wallet, gift cards, referral program, affiliates.
+// ---------------------------------------------------------------------------
+
+enum StoreCreditReason {
+  refund
+  return
+  gift_card
+  referral
+  cashback
+  adjust
+  order_payment
+  order_reversal
+}
+
+// §5.8 `store_credit_transactions` — the wallet ledger. `Customer.storeCreditBalance`
+// is the sum of `amount`, changed only in the same transaction as the row that
+// explains it. `(reason, reference)` is unique so automatic credits are idempotent.
+model StoreCreditTransaction {
+  id           String            @id @default(cuid(2))
+  customerId   String            @map("customer_id")
+  amount       Int
+  reason       StoreCreditReason
+  reference    String?
+  orderId      String?           @map("order_id")
+  balanceAfter Int               @map("balance_after")
+  note         String?
+  createdBy    String?           @map("created_by")
+  createdAt    DateTime          @default(now()) @map("created_at")
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([reason, reference])
+  @@index([customerId, createdAt])
+  @@index([orderId])
+  @@map("store_credit_transactions")
+}
+
+enum GiftCardStatus {
+  // Bought on the storefront, payment not yet confirmed: not usable.
+  pending
+  active
+  disabled
+  // Balance fully used (or moved to a wallet).
+  redeemed
+  expired
+  // Purchase never paid (timed out or failed).
+  cancelled
+}
+
+enum GiftCardSource {
+  admin
+  purchase
+}
+
+// §5.8 `gift_cards` — the code is stored only as an HMAC (`code_hash`) plus its
+// last 4 characters; the plaintext exists once, in the message that delivers it.
+model GiftCard {
+  id                  String         @id @default(cuid(2))
+  codeHash            String         @unique @map("code_hash")
+  last4               String
+  initialAmount       Int            @map("initial_amount")
+  balance             Int
+  currency            String         @default("BDT")
+  status              GiftCardStatus @default(active)
+  source              GiftCardSource @default(admin)
+  expiresAt           DateTime?      @map("expires_at")
+  purchaserCustomerId String?        @map("purchaser_customer_id")
+  purchaserName       String?        @map("purchaser_name")
+  purchaserPhone      String?        @map("purchaser_phone")
+  purchaserEmail      String?        @map("purchaser_email")
+  recipientName       String?        @map("recipient_name")
+  recipientPhone      String?        @map("recipient_phone")
+  recipientEmail      String?        @map("recipient_email")
+  message             String?
+  locale              String         @default("bn")
+  deliveredAt         DateTime?      @map("delivered_at")
+  // Storefront purchases are paid through the normal payment drivers but have
+  // no order, so the gateway reference lives here (see GiftCardPurchaseService).
+  paymentMethod       String?        @map("payment_method")
+  providerInstanceId  String?        @map("provider_instance_id")
+  paymentExternalRef  String?        @map("payment_external_ref")
+  paidAt              DateTime?      @map("paid_at")
+  paymentTimeoutAt    DateTime?      @map("payment_timeout_at")
+  // Unguessable id for the buyer's payment-result page; never the code.
+  purchaseToken       String?        @unique @map("purchase_token")
+  note                String?
+  createdBy           String?        @map("created_by")
+  createdAt           DateTime       @default(now()) @map("created_at")
+  updatedAt           DateTime       @updatedAt @map("updated_at")
+
+  purchaser    Customer?             @relation("GiftCardPurchaser", fields: [purchaserCustomerId], references: [id], onDelete: SetNull)
+  transactions GiftCardTransaction[]
+
+  @@index([status, createdAt])
+  @@index([paymentExternalRef])
+  @@index([last4])
+  @@map("gift_cards")
+}
+
+enum GiftCardTransactionReason {
+  issue
+  redeem
+  reversal
+  adjust
+  wallet_transfer
+  expire
+}
+
+model GiftCardTransaction {
+  id           String                    @id @default(cuid(2))
+  giftCardId   String                    @map("gift_card_id")
+  amount       Int
+  reason       GiftCardTransactionReason
+  reference    String?
+  orderId      String?                   @map("order_id")
+  balanceAfter Int                       @map("balance_after")
+  note         String?
+  createdBy    String?                   @map("created_by")
+  createdAt    DateTime                  @default(now()) @map("created_at")
+
+  giftCard GiftCard @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+
+  @@unique([reason, reference])
+  @@index([giftCardId, createdAt])
+  @@index([orderId])
+  @@map("gift_card_transactions")
+}
+
+enum ReferralStatus {
+  pending
+  rewarded
+  void
+}
+
+// §5.8 `referrals` — one row per referee phone (a person can only ever be
+// referred once), created when their first order is placed with a referral
+// code; the referrer is rewarded once that order completes (§6.12).
+model Referral {
+  id                 String         @id @default(cuid(2))
+  referrerCustomerId String         @map("referrer_customer_id")
+  refereeCustomerId  String?        @map("referee_customer_id")
+  refereePhone       String         @unique @map("referee_phone")
+  code               String
+  orderId            String         @unique @map("order_id")
+  status             ReferralStatus @default(pending)
+  refereeDiscount    Int            @default(0) @map("referee_discount")
+  rewardType         String?        @map("reward_type")
+  rewardAmount       Int?           @map("reward_amount")
+  rewardedAt         DateTime?      @map("rewarded_at")
+  voidReason         String?        @map("void_reason")
+  createdAt          DateTime       @default(now()) @map("created_at")
+  updatedAt          DateTime       @updatedAt @map("updated_at")
+
+  referrer Customer  @relation("Referrer", fields: [referrerCustomerId], references: [id], onDelete: Cascade)
+  referee  Customer? @relation("Referee", fields: [refereeCustomerId], references: [id], onDelete: SetNull)
+
+  @@index([referrerCustomerId, createdAt])
+  @@index([status])
+  @@map("referrals")
+}
+
+enum AffiliateStatus {
+  active
+  paused
+}
+
+enum AffiliateCommissionType {
+  percent
+  fixed
+}
+
+// §5.8 `affiliates` — influencers/partners. Orders are attributed by the
+// affiliate's link (`?aff=CODE`, within the attribution window) or by the
+// coupon linked to them; commission is percent (basis points) or fixed poisha.
+model Affiliate {
+  id              String                  @id @default(cuid(2))
+  name            String
+  code            String                  @unique
+  phone           String?
+  email           String?
+  discountId      String?                 @unique @map("discount_id")
+  commissionType  AffiliateCommissionType @default(percent) @map("commission_type")
+  commissionValue Int                     @map("commission_value")
+  attributionDays Int?                    @map("attribution_days")
+  status          AffiliateStatus         @default(active)
+  payoutMethod    String?                 @map("payout_method")
+  payoutDetails   String?                 @map("payout_details")
+  notes           String?
+  portalToken     String                  @unique @map("portal_token")
+  createdAt       DateTime                @default(now()) @map("created_at")
+  updatedAt       DateTime                @updatedAt @map("updated_at")
+
+  clickDays   AffiliateClickDay[]
+  conversions AffiliateConversion[]
+  payouts     AffiliatePayout[]
+
+  @@map("affiliates")
+}
+
+model AffiliateClickDay {
+  affiliateId String   @map("affiliate_id")
+  day         DateTime @db.Date
+  clicks      Int      @default(0)
+
+  affiliate Affiliate @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+
+  @@id([affiliateId, day])
+  @@map("affiliate_click_days")
+}
+
+enum AffiliateConversionStatus {
+  pending
+  approved
+  rejected
+  paid
+}
+
+model AffiliateConversion {
+  id             String                    @id @default(cuid(2))
+  affiliateId    String                    @map("affiliate_id")
+  orderId        String                    @unique @map("order_id")
+  source         String
+  orderAmount    Int                       @map("order_amount")
+  commission     Int
+  status         AffiliateConversionStatus @default(pending)
+  approvedAt     DateTime?                 @map("approved_at")
+  rejectedReason String?                   @map("rejected_reason")
+  payoutId       String?                   @map("payout_id")
+  createdAt      DateTime                  @default(now()) @map("created_at")
+  updatedAt      DateTime                  @updatedAt @map("updated_at")
+
+  affiliate Affiliate        @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  payout    AffiliatePayout? @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+
+  @@index([affiliateId, status])
+  @@index([status, createdAt])
+  @@map("affiliate_conversions")
+}
+
+model AffiliatePayout {
+  id          String   @id @default(cuid(2))
+  affiliateId String   @map("affiliate_id")
+  amount      Int
+  method      String
+  externalRef String?  @map("external_ref")
+  note        String?
+  createdBy   String   @map("created_by")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  affiliate   Affiliate             @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  conversions AffiliateConversion[]
+
+  @@index([affiliateId, createdAt])
+  @@map("affiliate_payouts")
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 17 (§16 M17) — expenses, materials & BOM, report builder, API keys,
+// outbound webhooks.
+// ---------------------------------------------------------------------------
+
+// §5.10 `expenses` — operating costs for the P&L. `category` is a key from the
+// `finance.expenseCategories` setting (admin-editable), so it stays a string.
+model Expense {
+  id            String   @id @default(cuid(2))
+  date          DateTime @db.Date
+  category      String
+  amount        Int
+  note          String?
+  attachmentUrl String?  @map("attachment_url")
+  supplierId    String?  @map("supplier_id")
+  createdBy     String   @map("created_by")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  supplier Supplier? @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+
+  @@index([date])
+  @@index([category, date])
+  @@map("expenses")
+}
+
+// Raw materials (fabric, buttons, thread, packaging). Quantities are whole
+// numbers of `unit` (pick a fine unit: cm, g, pcs); `costPrice` is poisha per
+// one `unit`.
+model Material {
+  id           String   @id @default(cuid(2))
+  sku          String   @unique
+  name         Json
+  unit         String
+  costPrice    Int      @default(0) @map("cost_price")
+  onHand       Int      @default(0) @map("on_hand")
+  reorderPoint Int      @default(0) @map("reorder_point")
+  supplierId   String?  @map("supplier_id")
+  notes        String?
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  supplier  Supplier?          @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  movements MaterialMovement[]
+  bomItems  BomItem[]
+
+  @@map("materials")
+}
+
+enum MaterialMovementReason {
+  opening
+  purchase_receive
+  production_consume
+  adjustment
+}
+
+model MaterialMovement {
+  id            String                 @id @default(cuid(2))
+  materialId    String                 @map("material_id")
+  delta         Int
+  onHandAfter   Int                    @map("on_hand_after")
+  unitCost      Int?                   @map("unit_cost")
+  reason        MaterialMovementReason
+  referenceType String?                @map("reference_type")
+  referenceId   String?                @map("reference_id")
+  note          String?
+  actor         String?
+  createdAt     DateTime               @default(now()) @map("created_at")
+
+  material Material @relation(fields: [materialId], references: [id], onDelete: Cascade)
+
+  @@index([materialId, createdAt])
+  @@index([referenceType, referenceId])
+  @@map("material_movements")
+}
+
+// One BOM line: `quantity` of a material per finished unit, plus wastage. A
+// null `variantId` applies to every variant of the product; a variant-specific
+// line for the same material replaces the product-wide one (the service
+// enforces one line per product/variant/material — Postgres treats NULLs as
+// distinct, so a unique index could not).
+model BomItem {
+  id             String   @id @default(cuid(2))
+  productId      String   @map("product_id")
+  variantId      String?  @map("variant_id")
+  materialId     String   @map("material_id")
+  quantity       Int
+  wastagePercent Int      @default(0) @map("wastage_percent")
+  note           String?
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  product  Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant  ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  material Material        @relation(fields: [materialId], references: [id], onDelete: Restrict)
+
+  @@index([productId])
+  @@index([materialId])
+  @@map("bom_items")
+}
+
+// Saved report-builder definitions (config validated by the shared
+// `reportConfigSchema`).
+model CustomReport {
+  id          String   @id @default(cuid(2))
+  name        String
+  description String?
+  config      Json
+  createdBy   String   @map("created_by")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("custom_reports")
+}
+
+// Only a SHA-256 hash of the key is stored; the plaintext is shown once at
+// creation. `prefix` (first characters) lets staff recognise a key.
+model ApiKey {
+  id         String    @id @default(cuid(2))
+  name       String
+  prefix     String    @unique
+  keyHash    String    @unique @map("key_hash")
+  scopes     String[]
+  expiresAt  DateTime? @map("expires_at")
+  lastUsedAt DateTime? @map("last_used_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdBy  String    @map("created_by")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@map("api_keys")
+}
+
+model OutboundWebhook {
+  id                  String    @id @default(cuid(2))
+  name                String
+  url                 String
+  // AES-256-GCM payload of the HMAC signing secret (APP_ENCRYPTION_KEY).
+  secret              Json
+  events              String[]
+  isActive            Boolean   @default(true) @map("is_active")
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  disabledReason      String?   @map("disabled_reason")
+  lastDeliveryAt      DateTime? @map("last_delivery_at")
+  createdBy           String    @map("created_by")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  deliveries WebhookDelivery[]
+
+  @@map("outbound_webhooks")
+}
+
+enum WebhookDeliveryStatus {
+  pending
+  succeeded
+  failed
+}
+
+model WebhookDelivery {
+  id             String                @id @default(cuid(2))
+  webhookId      String                @map("webhook_id")
+  eventId        String                @map("event_id")
+  event          String
+  payload        Json
+  status         WebhookDeliveryStatus @default(pending)
+  attempts       Int                   @default(0)
+  nextAttemptAt  DateTime?             @map("next_attempt_at")
+  responseStatus Int?                  @map("response_status")
+  lastError      String?               @map("last_error")
+  createdAt      DateTime              @default(now()) @map("created_at")
+  deliveredAt    DateTime?             @map("delivered_at")
+
+  webhook OutboundWebhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([webhookId, createdAt])
+  @@map("webhook_deliveries")
+}
